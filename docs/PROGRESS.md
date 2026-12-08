@@ -204,11 +204,89 @@ Decoded config after initialize: trader `7Gt1kiYGtX67rEYggacb51eMi3Z7N5DzPkMf6Cj
 
 ## Known gaps
 
-- No Next.js app and no devnet deploy. Those are SPEC §7 and §9.
+- No devnet deploy. That is SPEC §9. The Next.js app is Phase C below.
 - `initialize` does not read `config/jump-params.json`. The caller supplies the i64 scales.
 - When funding owed exceeds the reserve, the second deduction stops at the reserve. The token payout is then short one full funding charge plus the entire reserve, not two full charges.
 - The master trader is not onboarded on mainnet. Phoenix support ticket #1892 is that path. This phase does not send a mainnet transaction. On the fork the capability flags are the fixture's bytes.
 - The validator could not clone the mainnet PerpAssetMap. The fork trades on the LiteSVM dump. The SDK reader is covered by a read-only `getAccountInfo` test.
 - Global config and the log authority are local bytes at the mainnet addresses. They are not a clone of mainnet.
 - `marginPosted` stayed at `61090500` after the positions were closed. Hawkeye collateral left on the child is not swept by `vault_withdraw`.
+
+## Phase C
+
+Next.js app in `app/` (App Router, CSS, no Tailwind) plus two review fixes: the SDK retries the mainnet PerpAssetMap read, and `scripts/fork-up.sh` has `stop` and `status`.
+
+### How to run
+
+```
+source scripts/env.sh
+pnpm install
+pnpm --filter app test
+pnpm --filter app build
+bash scripts/fork-up.sh start
+pnpm --filter app start
+```
+
+The app listens on http://127.0.0.1:3000. `NODE_OPTIONS=--max-old-space-size=2048` comes from `scripts/env.sh`. Do not run `next build` at the same time as cargo.
+
+`bash scripts/fork-up.sh stop` kills the validator and frees port 8899. `status` prints whether it is up and exits 0 either way. `start` still resets the ledger.
+
+Playwright (Chromium is already under `~/.cache/ms-playwright`; the install skips the browser download):
+
+```
+source scripts/env.sh
+bash scripts/fork-up.sh start
+pnpm --filter app build
+pnpm --filter app e2e
+```
+
+On NixOS the Playwright config runs `ldd` and, if NSS/NSPR/ATK are missing, prepends the newest matching libraries from `/nix/store`. A normal FHS machine needs nothing extra.
+
+### What the app does
+
+- Trade reads the real mainnet PerpAssetMap (marks for every listed market) and the Phoenix public API (24h change, funding APR, hourly σ) for the selected symbol plus SOL, BTC, ETH, NVDA, TSLA, EURUSD, and GBPUSD. The quote card is `quote()` from the SDK. Submit, deposit, withdraw, onboard, and the fork-dev funding route send transactions only to `http://127.0.0.1:8899`.
+- Positions decodes the user's Position accounts. Take profit is `close_early` while PnL − funding is above −F. Settle waits for the fork clock. The tail stop waits until the mark is 35% through that position's fill.
+- Vault shows NAV, locked liability, gross one-sided OI against the SPEC §6 caps, a worst-case table, and an APY labelled `[modeled]`.
+- Wick replay scans 100 days of real hourly Phoenix marks, keeps drawdowns that trade back to the entry open inside the tenor, and compares a 10× stop filled at the wick low with a Kevlar floor settled at the expiry close. Premium is the SDK pricer.
+- Proof lists recent Kevlar transactions on the active network. Mainnet has none.
+- How it works states the formulas, what is live versus modeled, and that Phoenix ticket #1892 is still open.
+- Network defaults to the local fork when port 8899 answers, otherwise mainnet read-only. Mainnet disables every trade button. The wallet adapter offers Phantom and Solflare. The fork also offers a browser-generated dev key, airdropped and funded with the fixture's test USDC through Ember. "Onboard on fork" is `register_trader` plus `set_trader_capabilities_delegated`, and the page shows the on-chain compliance result.
+- Geofence: the banner always names US/UK/CA. Middleware rewrites to `/blocked` when `x-vercel-ip-country`, `cf-ipcountry`, or `x-country-code` is US, GB, UK, or CA. A local request has no country header.
+
+### Decisions
+
+- Custom CSS instead of Tailwind so `next build` stays inside a 2 GB heap. `transpilePackages` is `@kevlar/sdk`. The client imports SDK subpaths (`pricing`, `ids`, `pdas`) and does not import `fork.ts`, which reads the filesystem.
+- The server caches the decoded PerpAssetMap for 15 seconds and symbol stats for 60 seconds. A failed refresh keeps the previous map. `fetchPerpAssetMap` tries 4 times, 20 seconds each, backoff 400ms · 3^(n−1), and strips URLs from the error so the RPC key cannot leak. Candle fetches retry the same way with a 25 second abort.
+- The quote card uses mainnet realized σ (the launch floor until 24 hourly samples). A second line shows the launch-floor quote. That second number is what the fork program charges, because bootstrap records one hourly mark and the on-chain buffer needs 24.
+- The fork fee payer is the fixture payer. The browser key signs as the trader. User transactions are v0, partial-signed, simulated with `sigVerify: false`, and submitted only to 127.0.0.1. An oracle update is in the same transaction as open, close, settle, and tail. The lookup table address and the last oracle timestamp live in gitignored `fixtures/cache/fork/app-state.json`.
+- Fork USDC is the fixture collateral mint. Funding mints fake USDC to the user and deposits it through Ember. The vault then pulls canonical USDC. This never runs in mainnet mode.
+- Wallet connect on mainnet uses the public `https://api.mainnet-beta.solana.com` endpoint only so an extension can connect. Market data is read on the server. There is no mainnet `sendTransaction` path.
+- Wick settlement is the close of the last hourly bar inside the tenor, not the rebound high. Windows that start within six hours of a deeper wick are dropped. The comparison is a long.
+- Expiry and the live PnL use the fork clock. Wall-clock `Date.now()` is 2026; the validator session is Monday 2024-01-08 15:00 UTC.
+- One open position per market. Phoenix children are `max_positions = 1`.
+- 24h, funding, and σ are not fetched for all ~100 markets. The marks are. Unenriched rows show an em dash.
+
+### Test results
+
+`pnpm --filter app build` succeeded (Next.js 15.5.29) under `NODE_OPTIONS=--max-old-space-size=2048`.
+
+`pnpm --filter app e2e` with the fork running: 1 passed, 1.1m. The test uses the fork dev wallet to fund, onboard, deposit 1,000 USDC, open a $50 SOL 24h long, see it on Positions, and close it, then switches to mainnet and checks that markets render and the open button is disabled. Screenshots are in `docs/screenshots/`.
+
+`pnpm -r test`: SDK 7 passed, including the read-only mainnet PerpAssetMap decode in 12.0s. Keeper 3 passed. App wick and PnL tests 10 passed.
+
+`cargo +stable test -p kevlar-math --jobs 2 -- --test-threads=1`: 6 passed.
+
+`cargo +stable test -p kevlar --test suite --jobs 2 -- --test-threads=1` with `PHOENIX_MAINNET_BPF_PROGRAMS=1`: 14 passed, 1 ignored, 27.05s.
+
+A direct server smoke of the same fork path (bootstrap, onboard, Ember fund, vault deposit, open, close) landed before the browser run. Onboard compliance passed with capability flags 62. The open position status was 1 and the close wrote status 2. No mainnet transaction was sent. The validator's mainnet PerpAssetMap clone failed again and the fork kept the local fixture map.
+
+### Known gaps
+
+- The Kevlar master trader is not onboarded on mainnet. Ticket #1892 is still open. Mainnet mode cannot trade.
+- The fork trades the LiteSVM fixture map, not a live clone of the mainnet PerpAssetMap. Marks on the trade list are mainnet; the fill uses the fixture mark (SOL $150 in this dump).
+- Until 24 hourly marks are recorded, the program charges the launch-floor σ. The card shows both quotes.
+- Fork USDC is the fixture mint. It is not mainnet USDC.
+- The geofence is a header check plus a banner. It is not a legal control.
+- `marginPosted` is still not swept after a close. That was already true in Phase B.
+- Phantom and Solflare are wired, and the Playwright run used the fork dev wallet rather than a browser extension.
 

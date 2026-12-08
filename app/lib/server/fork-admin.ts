@@ -26,9 +26,11 @@ import {
   instructionFromFixture,
   keypairByPubkey,
   loadManifest,
+  nextOracleTimestamp,
   oracleUpdateData,
   phoenixDiscriminant,
   readClock,
+  splineUpdateData,
   type ForkManifest,
 } from "@kevlar/sdk/fork";
 import {
@@ -61,12 +63,14 @@ import {
   lpMintPda,
   marketPda,
   phoenixTrader,
+  programDataPda,
   positionPda,
   traderPda,
   vaultPda,
   vaultTokenPda,
   volPda,
 } from "@kevlar/sdk/pdas";
+import { PhoenixClient } from "@kevlar/sdk/phoenix";
 import { findListed, ticksToUsd } from "@kevlar/sdk/perp";
 import { readCompliance, type ComplianceCheck } from "../compliance.ts";
 import { FORK_RPC, ROOT, forkConnection, publicError } from "./env.ts";
@@ -303,15 +307,50 @@ async function cover(payer: Keypair, alt: PublicKey, ixs: TransactionInstruction
   await extendLookupTable(connection, payer, alt, missing);
 }
 
-function nextOracle(updates: { symbol: string; usd: number }[]): TransactionInstruction {
-  const state = readState();
-  const prev = state.oracleTs ? BigInt(state.oracleTs) : 1_900_010_000n;
-  const timestamp = prev + 1n;
-  writeState({ ...state, oracleTs: timestamp.toString() });
-  return instructionFromFixture(manifest().oracle, oracleUpdateData(timestamp, updates));
+function ixSigners(ix: TransactionInstruction, payer: Keypair): Keypair[] {
+  const m = manifest();
+  const out: Keypair[] = [];
+  const seen = new Set<string>([payer.publicKey.toBase58()]);
+  for (const meta of ix.keys) {
+    if (!meta.isSigner) continue;
+    const id = meta.pubkey.toBase58();
+    if (seen.has(id)) continue;
+    seen.add(id);
+    out.push(keypairByPubkey(m, FORK_DIR, id));
+  }
+  return out;
 }
 
+/**
+ * Publish `usd`, then point the spline at the mark Phoenix actually stored.
+ * The returned instructions repeat that same USD (so the slot is fresh and the
+ * price does not walk) and move the spline to those ticks.
+ */
+async function alignBook(symbol: string, usd: number): Promise<{ ixs: TransactionInstruction[]; quotePerLot: bigint }> {
+  const m = manifest();
+  const spline = m.splines[symbol];
+  if (!spline) throw new Error(`${symbol} has no spline instruction`);
+  const payer = payerOf(m);
+  const publish = instructionFromFixture(m.oracle, oracleUpdateData(nextOracleTimestamp(FORK_DIR), [{ symbol, usd }]));
+  await sendLegacy("mark", [publish], payer, ixSigners(publish, payer));
+  const data = await account(new PublicKey(m.wiring.map));
+  const listed = data ? findListed(data, symbol) : undefined;
+  if (!listed) throw new Error(`${symbol} missing from the fork map`);
+  const again = instructionFromFixture(m.oracle, oracleUpdateData(nextOracleTimestamp(FORK_DIR), [{ symbol, usd }]));
+  return {
+    ixs: [again, instructionFromFixture(spline, splineUpdateData(listed.markTicks))],
+    quotePerLot: listed.markTicks * listed.tickSize,
+  };
+}
+
+/** Current mainnet mark, then the fork map if the public API is down. */
 async function markUsd(symbol: string): Promise<number> {
+  try {
+    const live = await new PhoenixClient().marketView(symbol);
+    if (live.markUsd > 0) return live.markUsd;
+  } catch {
+    // The fork map still has the last published mark.
+  }
   const m = manifest();
   const data = await account(new PublicKey(m.wiring.map));
   if (!data) throw new Error("fixture perp asset map missing");
@@ -410,11 +449,17 @@ async function bootstrapInner(): Promise<{ signatures: string[]; markets: string
       lpMint,
       usdc,
       trader,
+      programAccount: KEVLAR_PROGRAM_ID,
+      programData: programDataPda()[0],
+      map: new PublicKey(m.wiring.map),
+      builder: new PublicKey(m.wiring.builderAuthority),
       args: {
         ...SPEC_PRIORS,
         maxPositionNotional: 1_000_000_000_000n,
         stalenessSecs: 3600,
         crankBounty: 1000n,
+        maxSlippageBps: 100,
+        maxBuilderFeeBps: 100,
       },
     })), payer));
   }
@@ -452,6 +497,7 @@ async function bootstrapInner(): Promise<{ signatures: string[]; markets: string
     try {
       signatures.push(await sendLegacy(`hourly-${symbol}`, withBudget(recordHourlyIx({
         payer: payer.publicKey,
+        config,
         market: marketPda(meta.assetId)[0],
         vol: volPda(meta.assetId)[0],
         map: new PublicKey(m.wiring.map),
@@ -463,6 +509,7 @@ async function bootstrapInner(): Promise<{ signatures: string[]; markets: string
       try {
         signatures.push(await sendLegacy(`gap-${symbol}`, withBudget(recordGapIx({
           payer: payer.publicKey,
+          config,
           market: marketPda(meta.assetId)[0],
           gap: gapPda(meta.assetId)[0],
           map: new PublicKey(m.wiring.map),
@@ -620,17 +667,13 @@ export async function buildOpen(input: {
     const loaded = await loadMarket(input.symbol);
     const usd = await markUsd(input.symbol);
     const m = manifest();
-    const mapData = await account(new PublicKey(m.wiring.map));
-    const listed = mapData ? findListed(mapData, input.symbol) : undefined;
-    if (!listed) throw new Error(`${input.symbol} missing from the fork map`);
-    const quotePerLot = listed.markTicks * listed.tickSize;
-    if (quotePerLot <= 0n) throw new Error("mark is zero");
-    const lots = input.notional / quotePerLot;
+    const refresh = await alignBook(input.symbol, usd);
+    if (refresh.quotePerLot <= 0n) throw new Error("mark is zero");
+    const lots = input.notional / refresh.quotePerLot;
     if (lots < 1n) throw new Error(`notional is below one base lot (mark about $${usd.toFixed(2)})`);
     const payer = payerOf(m);
     const usdc = new PublicKey(m.wiring.usdcMint);
     const position = positionPda(user, loaded.market, input.nonce)[0];
-    const refresh = nextOracle([{ symbol: input.symbol, usd }]);
     const open = openIx({
       user,
       userTrader: phoenixTrader(user, 0, 0),
@@ -649,7 +692,7 @@ export async function buildOpen(input: {
         floorBps: input.floorBps,
         tenor: input.tenor === "24h" ? 0 : 1,
         side: input.side === "long" ? 0 : 1,
-        slippageBps: 500,
+        slippageBps: 100,
         nonce: input.nonce,
         gtiCount: m.wiring.gti.length,
         atbCount: m.wiring.atb.length,
@@ -657,7 +700,7 @@ export async function buildOpen(input: {
     });
     const [budget, ix] = withBudget(open);
     if (!budget || !ix) throw new Error("missing instruction");
-    return partialSign([budget, refresh, ix], user, payer);
+    return partialSign([budget, ...refresh.ixs, ix], user, payer);
   });
 }
 
@@ -688,17 +731,17 @@ export async function buildClose(input: {
       withdrawQueue: new PublicKey(m.wiring.withdrawQueue),
       ...tradeTail(m, loaded.account),
       args: {
-        slippageBps: input.kind === "tail" ? 1500 : 800,
+        slippageBps: 100,
         gtiCount: m.wiring.gti.length,
         atbCount: m.wiring.atb.length,
       },
       nonce: input.nonce,
     };
     const ix = input.kind === "close" ? closeEarlyIx(body) : input.kind === "settle" ? settleIx(body) : tailIx(body);
-    const refresh = nextOracle([{ symbol: input.symbol, usd }]);
+    const refresh = await alignBook(input.symbol, usd);
     const [budget, trade] = withBudget(ix);
     if (!budget || !trade) throw new Error("missing instruction");
-    return partialSign([budget, refresh, trade], user, payerOf(m));
+    return partialSign([budget, ...refresh.ixs, trade], user, payerOf(m));
   });
 }
 

@@ -88,3 +88,13 @@ export function fundingApr(hourlyPercent: number): number | null {
   if (!Number.isFinite(hourlyPercent)) return null;
   return (hourlyPercent / 100) * 24 * 365;
 }
+
+/**
+ * One `marketStatsV2` row. `annualizedPercent` is already a percent (11.7 means 11.7% APR).
+ * The returned funding APR is a fraction, matching `fundingApr`.
+ */
+export function statQuote(mark: number, prevDay: number, annualizedPercent: number): { change24h: number | null; fundingApr: number | null } {
+  const change24h = mark > 0 && prevDay > 0 ? (mark - prevDay) / prevDay : null;
+  const fundingApr = Number.isFinite(annualizedPercent) ? annualizedPercent / 100 : null;
+  return { change24h, fundingApr };
+}

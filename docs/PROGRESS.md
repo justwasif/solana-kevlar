@@ -14,7 +14,7 @@ Phase A (program and LiteSVM) and Phase B (TypeScript SDK, keeper, local fork, e
 
 ```
 source scripts/env.sh
-CARGO_BUILD_JOBS=2 cargo-build-sbf --jobs 2 \
+CARGO_BUILD_JOBS=2 cargo-build-sbf --arch v3 --jobs 2 \
   --skip-tools-install --patch-binaries-for-nix false \
   --manifest-path programs/kevlar/Cargo.toml
 ```
@@ -393,3 +393,7 @@ The ignored test is `export_fork_fixture`. The 25 include every audit regression
 - The geofence is a header check plus a banner.
 - L-3 is covered in `kevlar-math`, not by a LiteSVM invocation.
 
+
+## Dec 8: devnet deploy
+
+The program is built for SBPF v3 (`--arch v3`) because devnet no longer accepts v0 programs. The LiteSVM suite passed on the v3 build (25 passed, 1 ignored). Deployed to devnet as `y2LEybHdPntuohqKMfwcGG41kqP1Kthx9yRdZ1KqBcu`; details in [DEPLOYMENTS.md](DEPLOYMENTS.md).

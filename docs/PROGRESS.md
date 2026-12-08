@@ -290,3 +290,106 @@ A direct server smoke of the same fork path (bootstrap, onboard, Ember fund, vau
 - `marginPosted` is still not swept after a close. That was already true in Phase B.
 - Phantom and Solflare are wired, and the Playwright run used the fork dev wallet rather than a browser extension.
 
+## Phase D
+
+Every finding in `docs/AUDIT.md` is fixed, with a regression test that names the attack. The app trades the fork at the current Phoenix mark, and the market list shows funding APR and 24h change for every listed market. Final docs are `README.md`, `docs/DESIGN.md`, `docs/DEMO.md`, and `docs/DEPLOYMENTS.md`.
+
+### Audit fixes
+
+- C-1 / H-1. Config `max_slippage_bps` defaults to 100 and cannot exceed 200. User open and close-early reject a requested slippage of 0 or above the cap. Settle and the tail stop ignore the caller's slippage and use the cap, so a crank cannot pick the limit. Collateral, the lock, and the caps are sized at the high side of the band. After a full fill inside the band, floor, premium, reserve, and open interest scale to the actual notional and the excess is refunded. A close does not reprice the floor. Tests: `wide_open_slippage_is_rejected`, `fill_stays_inside_the_mark_band`.
+- H-2. `initialize` stores the PerpAssetMap address. Every later read requires that key and an owner of Phoenix Eternal. The fork map is not the mainnet address, so this is config, not a hardcoded pubkey. Test: `fake_perp_asset_map_is_rejected`.
+- H-3 / M-5. Hawkeye must be `RiSeVw3ZjNfsaXPRb4mgaqYaEEt41pNNJoDvVh7pgQj`. `decode_fill` requires the return-data program to be Phoenix or Flight. Flight's fee-override CPI clears that return data, so the builder fee is read from the builder account (u64 at offset 80) and rejected above `max_builder_fee_bps`. Tests: `hawkeye_program_must_be_the_real_one`, plus the fill path. L-2 tests cover the builder.
+- H-4. `initialize` requires the upgrade authority on ProgramData, before the other checks. μ ≥ 0, λ ≥ 0, crank bounty ≤ 1_000_000 atoms, slippage and builder fee inside their caps, and the mint is an initialized 6-decimal SPL mint (the fork mint is not mainnet USDC, so the check is the mint layout, not a hardcoded address). Test: `initialize_requires_the_upgrade_authority`.
+- M-1. Positive funding is taken from the reserve after the bounty. Only the excess reduces the floor. Negative funding is added once. Test: `funding_reduces_the_payout`.
+- M-2. If the user payout exceeds the escrow USDC, the whole excess is added to `margin_posted` so the NAV identity still holds. Test: `settled_profit_keeps_the_nav_identity`.
+- M-3. Locked liability and the §6 caps use `(stop − floor) + 500` bps. A 10% floor is still 30%. A 1 bp floor locks just under 40%, and the risk notional is scaled so the dollar tail matches. Test: `tiny_floor_locks_the_wider_tail`.
+- M-4. The top-up uses `leverage_for_size` on the four Phoenix tiers for that position's base lots. Size past the last tier is 1×. Test: `margin_uses_the_tier_for_the_size`.
+- L-1. A crank bounty of 0 pays 0. Test: `zero_crank_bounty_pays_nothing`.
+- L-2. The builder authority must be the one stored on Config, and the registered fee must be within the cap. Tests: `foreign_builder_is_rejected`, `builder_fee_above_the_cap_is_rejected`.
+- L-3. `settle_payout` returns an error when the user amount does not fit in a `u64`. The LiteSVM fixture cannot reach that magnitude, so the regression is the math test `settle_payout_rejects_u64_overflow`, not a program invocation.
+
+`every_cap_rejects` sizes the global leg off the high side of the band. BTC's tick is coarse, and the old 30/20/30 split missed the cap or tripped the crypto bucket.
+
+### Fork marks
+
+`scripts/fork-up.sh start` loads Kevlar with `--upgradeable-program` (the fixture payer is the upgrade authority) and then runs `scripts/live-marks.ts`. That reads each market's current mark from the public Phoenix API, cancels the fixture maker ladder, publishes one oracle update per symbol (a combined update exceeds 1232 bytes), reads the ticks Phoenix stored, and sets the spline to those ticks. The spline is the book. Later refreshes resend the same USD. Round-tripping ticks through `usdToTicks` walks the mark up by a fraction of a percent and the 1% band then rejects the fill. The published USD and the measured ticks are gitignored `fixtures/cache/fork/oracle-usd.json`. Oracle timestamps start at `1_900_010_000` because the dump already accepted `1_900_000_001` through `1_900_000_006`. The mainnet PerpAssetMap clone still fails on this machine. The fork keeps the local map and overwrites its marks.
+
+The keeper skips 176-byte accounts whose magic is not a market. The vault is the same size.
+
+### App
+
+The order card stays inside its column. Signatures ellipsize, with copy and an Explorer link (the fork uses `cluster=custom&customUrl=http://127.0.0.1:8899`). Inputs share the dark field style. The market list takes one `marketStatsV2` websocket snapshot for funding APR and 24h change on every symbol, cached for 60 seconds. Per-symbol HTTP views return 429 past a handful of calls, which is why the first board left most rows empty. Positions show the fork clock, time to expiry, and a PnL bar with the floor and the −35% stop.
+
+### How to run
+
+Same as Phase C, plus:
+
+```
+source scripts/env.sh
+bash scripts/fork-up.sh start
+pnpm exec tsx scripts/e2e.ts
+```
+
+`start` republishes live marks. Do not run that next to `next build` or cargo.
+
+### Decisions
+
+- Fee cap is the builder-state word at offset 80, not Flight's `fee_bps_override`.
+- USDC at initialize is "SPL mint, 6 decimals, initialized", not the mainnet mint address.
+- Single funding charge. NAV uses `margin_posted += beyond` when the payout exceeds escrow.
+- Liability bps = (stop − floor) + 500. Caps consume `notional * liability_bps / 3000`.
+- L-3 is a math-level `Result`. The suite does not try to overflow a `u64` on the fixture.
+- Phoenix's on-chain tick conversion is not `usdToTicks`. Publish a USD once, spline to the stored ticks, resend that USD.
+- Oracle updates are one market per transaction.
+- The market board is one websocket snapshot, not 230 HTTP calls.
+- Vault and market accounts share a size. The keeper filters on magic.
+
+### Test results
+
+`pnpm -r test`: SDK 7 passed (including the read-only mainnet PerpAssetMap decode and the Rust grid cross-check). Keeper 4 passed. App 11 passed.
+
+`cargo +stable test -p kevlar-math --jobs 2 -- --test-threads=1`:
+
+```
+running 11 tests
+test tests::caps_reject_each_limit ... ok
+test tests::funding_is_charged_once_from_the_reserve ... ok
+test tests::jump_is_monotonic_and_bounded ... ok
+test tests::leverage_steps_down_with_size ... ok
+test tests::payout_splits_floor_and_tail ... ok
+test tests::price_band_rejects_a_dislocated_fill ... ok
+test tests::settle_payout_rejects_u64_overflow ... ok
+test tests::short_spread_is_finite ... ok
+test tests::spec_pricing_vectors_match_to_the_cent ... ok
+test tests::tiny_floor_locks_the_wider_tail ... ok
+test tests::vol_floor_and_clamp ... ok
+
+test result: ok. 11 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+```
+
+`cargo +stable test -p kevlar --test suite --jobs 2 -- --test-threads=1` with `PHOENIX_MAINNET_BPF_PROGRAMS=1`:
+
+```
+test result: ok. 25 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 48.83s
+```
+
+The ignored test is `export_fork_fixture`. The 25 include every audit regression named above.
+
+`pnpm --filter app build` succeeded (Next.js 15.5.29).
+
+`bash scripts/fork-up.sh start` then `pnpm exec tsx scripts/e2e.ts` exited 0. The run deposited, opened, closed early, staged and executed, tailed a crash to 60% of the published SOL mark (status 3), restored the mark, warped +25h, settled, ran one keeper cycle (hourly, gap, settle), and withdrew. SOL filled near $60, the live mark, not the $150 fixture. The mainnet PerpAssetMap clone failed again and the fork kept the local map.
+
+`pnpm --filter app e2e` with that fork: 1 passed, 1.6m. Screenshots are in `docs/screenshots/`. No mainnet transaction was sent.
+
+### Known gaps
+
+- Devnet is not deployed. `target/deploy/kevlar.so` is 311,432 bytes. Rent-exempt program data is about 2.17 SOL, and the deploy buffer needs about 4.4 SOL free. The deployer balance is 0.099095453 SOL. The one-line command is in `docs/DEPLOYMENTS.md`.
+- Mainnet trading is blocked on Phoenix ticket #1892. No mainnet transaction has been sent.
+- The fork's mainnet PerpAssetMap clone fails. Live marks are written onto the fixture map.
+- `usdToTicks` does not match Phoenix's stored ticks. Callers must use the measured mark.
+- Until 24 hourly marks are recorded, the program charges the launch-floor σ. The card shows both quotes.
+- Fork USDC is the fixture mint.
+- `marginPosted` is still not swept after a close. The Phase D withdraw left it non-zero.
+- The geofence is a header check plus a banner.
+- L-3 is covered in `kevlar-math`, not by a LiteSVM invocation.
+

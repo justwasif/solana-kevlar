@@ -26,6 +26,61 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
+PID_FILE=fixtures/cache/fork/validator.pid
+
+stop_validator() {
+  if [[ -f "$PID_FILE" ]]; then
+    local pid
+    pid="$(cat "$PID_FILE")"
+    if [[ -n "$pid" ]] && kill -0 "$pid" 2>/dev/null; then
+      kill "$pid" 2>/dev/null || true
+      for _ in $(seq 1 20); do
+        if ! kill -0 "$pid" 2>/dev/null; then break; fi
+        sleep 0.25
+      done
+      if kill -0 "$pid" 2>/dev/null; then
+        kill -9 "$pid" 2>/dev/null || true
+        wait "$pid" 2>/dev/null || true
+      fi
+    fi
+    rm -f "$PID_FILE"
+  fi
+  if command -v fuser >/dev/null 2>&1; then
+    fuser -k 8899/tcp >/dev/null 2>&1 || true
+  fi
+  sleep 0.5
+}
+
+rpc_up() {
+  solana cluster-version -u http://127.0.0.1:8899 >/dev/null 2>&1
+}
+
+if [[ "$MODE" == "stop" ]]; then
+  stop_validator
+  echo "fork stopped"
+  exit 0
+fi
+
+if [[ "$MODE" == "status" ]]; then
+  if rpc_up; then
+    pid="down"
+    if [[ -f "$PID_FILE" ]]; then pid="$(cat "$PID_FILE")"; fi
+    echo "fork running pid=$pid rpc=http://127.0.0.1:8899"
+    exit 0
+  fi
+  if [[ -f "$PID_FILE" ]]; then
+    echo "fork stopped stale-pid=$(cat "$PID_FILE")"
+  else
+    echo "fork stopped"
+  fi
+  exit 0
+fi
+
+if [[ "$MODE" != "start" && "$MODE" != "restart" ]]; then
+  echo "fork-up: unknown mode $MODE (use start, restart, stop, or status)" >&2
+  exit 1
+fi
+
 MANIFEST=fixtures/cache/fork/manifest.json
 if [[ ! -f "$MANIFEST" ]]; then
   echo "fork-up: exporting LiteSVM fixture"
@@ -55,18 +110,6 @@ manifest_field() {
 
 if [[ -z "$UNIX" ]]; then UNIX="$(manifest_field unix)"; fi
 if [[ -z "$SLOT" ]]; then SLOT="$(manifest_field slot)"; fi
-
-stop_validator() {
-  if [[ -f fixtures/cache/fork/validator.pid ]]; then
-    kill "$(cat fixtures/cache/fork/validator.pid)" 2>/dev/null || true
-    wait "$(cat fixtures/cache/fork/validator.pid)" 2>/dev/null || true
-    rm -f fixtures/cache/fork/validator.pid
-  fi
-  if command -v fuser >/dev/null 2>&1; then
-    fuser -k 8899/tcp >/dev/null 2>&1 || true
-  fi
-  sleep 1
-}
 
 scrub_log() {
   if [[ -f fixtures/cache/fork/validator.log ]]; then

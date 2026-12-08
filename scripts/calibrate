@@ -1,0 +1,243 @@
+#!/usr/bin/env python3
+"""Fit jump priors from Phoenix public hourly candles. Read-only HTTP.
+
+Writes config/jump-params.json with the raw fit and the operational values
+passed to initialize. A window with no -10% hourly print does not become
+lambda = 0: the operational rate shrinks toward the spec prior.
+"""
+
+import json
+import urllib.error
+import urllib.parse
+import urllib.request
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+API = "https://perp-api.phoenix.trade"
+WINDOW_DAYS = 90
+HOUR_MS = 3_600_000
+YEAR_HOURS = 365 * 24
+# Pseudo-counts. Zero observed jumps leave the operational rate at the prior.
+PRIOR_STRENGTH = 8
+JUMP = -0.10
+
+# Spec §5 priors. FX is an engineering stand-in until that book has history.
+PRIORS = {
+    "SOL": {"bucket": "crypto", "lambda_per_year": 8.0, "mu_excess_usd_per_1k": 45.0},
+    "BTC": {"bucket": "crypto", "lambda_per_year": 8.0, "mu_excess_usd_per_1k": 45.0},
+    "NVDA": {"bucket": "equity", "lambda_per_year": 3.0, "mu_excess_usd_per_1k": 35.0},
+    "TSLA": {"bucket": "equity", "lambda_per_year": 3.0, "mu_excess_usd_per_1k": 35.0},
+    "EURUSD": {"bucket": "fx", "lambda_per_year": 2.0, "mu_excess_usd_per_1k": 20.0},
+}
+WEEKEND_PRIOR_USD_PER_1K = 1.20
+
+
+def fetch_candles(symbol: str, start_ms: int, end_ms: int) -> list:
+    rows = []
+    cursor = start_ms
+    while cursor < end_ms:
+        query = urllib.parse.urlencode(
+            {
+                "timeframe": "1h",
+                "startTime": cursor,
+                "endTime": end_ms,
+                "limit": 2500,
+            }
+        )
+        url = f"{API}/v1/candles/{urllib.parse.quote(symbol)}?{query}"
+        req = urllib.request.Request(url, headers={"Accept": "application/json"})
+        with urllib.request.urlopen(req, timeout=60) as resp:
+            page = json.loads(resp.read().decode())
+        if not isinstance(page, list) or not page:
+            break
+        page.sort(key=lambda row: row["time"])
+        if rows and page[0]["time"] <= rows[-1]["time"]:
+            page = [row for row in page if row["time"] > rows[-1]["time"]]
+        if not page:
+            break
+        rows.extend(page)
+        nxt = page[-1]["time"] + HOUR_MS
+        if nxt <= cursor:
+            break
+        cursor = nxt
+        if len(page) < 2500:
+            break
+    return rows
+
+
+def mark(row: dict) -> float:
+    value = row.get("markClose")
+    if value is None:
+        value = row["close"]
+    return float(value)
+
+
+def hourly_returns(rows: list) -> list:
+    out = []
+    for prev, cur in zip(rows, rows[1:]):
+        dt = cur["time"] - prev["time"]
+        # Skip holes so a weekend gap is not counted as one hourly jump.
+        if dt < 3_000_000 or dt > 5_400_000:
+            continue
+        p0 = mark(prev)
+        p1 = mark(cur)
+        if p0 <= 0 or p1 <= 0:
+            continue
+        out.append(p1 / p0 - 1.0)
+    return out
+
+
+def fit_jumps(returns: list, span_hours: float, prior: dict) -> dict:
+    jumps = [r for r in returns if r <= JUMP]
+    excess = [(-r - 0.10) * 1000.0 for r in jumps]
+    years = span_hours / YEAR_HOURS if span_hours > 0 else 0.0
+    n = len(jumps)
+    lam_raw = (n / years) if years > 0 else 0.0
+    mu_raw = (sum(excess) / n) if n else None
+    k = PRIOR_STRENGTH
+    lam_op = (n * lam_raw + k * prior["lambda_per_year"]) / (n + k)
+    if mu_raw is None:
+        mu_op = prior["mu_excess_usd_per_1k"]
+        mu_note = "no -10% hourly print; operational mu is the spec prior"
+    else:
+        mu_op = (n * mu_raw + k * prior["mu_excess_usd_per_1k"]) / (n + k)
+        mu_note = f"shrunk toward the prior with {k} pseudo-observations"
+    return {
+        "hourly_returns": len(returns),
+        "span_hours": round(span_hours, 2),
+        "jumps_beyond_10pct": n,
+        "worst_hourly_return": round(min(returns), 6) if returns else None,
+        "raw": {
+            "lambda_per_year": round(lam_raw, 6),
+            "mu_excess_usd_per_1k": None if mu_raw is None else round(mu_raw, 4),
+            "used_as_operational": False,
+        },
+        "operational": {
+            "lambda_per_year": round(lam_op, 6),
+            "mu_excess_usd_per_1k": round(mu_op, 4),
+            "note": mu_note,
+        },
+    }
+
+
+def weekend_gaps(rows: list) -> dict:
+    by_day = {}
+    for row in rows:
+        ts = datetime.fromtimestamp(row["time"] / 1000, timezone.utc)
+        by_day.setdefault(ts.date(), []).append((ts, row))
+    adverse = []
+    for day, candles in by_day.items():
+        if day.weekday() != 4:
+            continue
+        friday = [c for c in candles if c[0].hour >= 21]
+        if not friday:
+            continue
+        friday_px = mark(friday[-1][1])
+        monday = day + timedelta(days=3)
+        reopen = [
+            c
+            for c in by_day.get(monday, [])
+            if c[0].hour > 14 or (c[0].hour == 14 and c[0].minute >= 30)
+        ]
+        if not reopen or friday_px <= 0:
+            continue
+        gap = mark(reopen[0][1]) / friday_px - 1.0
+        adverse.append(max(0.0, -gap) * 1000.0)
+    if not adverse:
+        return {
+            "pairs": 0,
+            "raw_mean_adverse_usd_per_1k": None,
+            "operational_usd_per_1k": WEEKEND_PRIOR_USD_PER_1K,
+            "note": "no Friday-close to Monday-reopen pair; operational value is the $1.20 prior",
+        }
+    mean = sum(adverse) / len(adverse)
+    op = (len(adverse) * mean + PRIOR_STRENGTH * WEEKEND_PRIOR_USD_PER_1K) / (
+        len(adverse) + PRIOR_STRENGTH
+    )
+    return {
+        "pairs": len(adverse),
+        "raw_mean_adverse_usd_per_1k": round(mean, 4),
+        "operational_usd_per_1k": round(op, 4),
+        "note": f"shrunk toward the $1.20 prior with {PRIOR_STRENGTH} pseudo-observations",
+    }
+
+
+def main() -> None:
+    end = datetime.now(timezone.utc)
+    start = end - timedelta(days=WINDOW_DAYS)
+    start_ms = int(start.timestamp() * 1000)
+    end_ms = int(end.timestamp() * 1000)
+    symbols = {}
+    for symbol, prior in PRIORS.items():
+        try:
+            rows = fetch_candles(symbol, start_ms, end_ms)
+        except urllib.error.HTTPError as err:
+            symbols[symbol] = {
+                "bucket": prior["bucket"],
+                "error": f"HTTP {err.code}",
+                "operational": {
+                    "lambda_per_year": prior["lambda_per_year"],
+                    "mu_excess_usd_per_1k": prior["mu_excess_usd_per_1k"],
+                    "note": "request failed; operational values are the prior",
+                },
+            }
+            continue
+        if len(rows) < 2:
+            symbols[symbol] = {
+                "bucket": prior["bucket"],
+                "candles": len(rows),
+                "operational": {
+                    "lambda_per_year": prior["lambda_per_year"],
+                    "mu_excess_usd_per_1k": prior["mu_excess_usd_per_1k"],
+                    "note": "too few candles; operational values are the prior",
+                },
+            }
+            continue
+        span_hours = (rows[-1]["time"] - rows[0]["time"]) / HOUR_MS
+        fitted = fit_jumps(hourly_returns(rows), span_hours, prior)
+        entry = {
+            "bucket": prior["bucket"],
+            "candles": len(rows),
+            "prior": {
+                "lambda_per_year": prior["lambda_per_year"],
+                "mu_excess_usd_per_1k": prior["mu_excess_usd_per_1k"],
+            },
+            **fitted,
+        }
+        if prior["bucket"] == "equity":
+            entry["weekend_gap"] = weekend_gaps(rows)
+        symbols[symbol] = entry
+
+    doc = {
+        "source": API,
+        "window_days": WINDOW_DAYS,
+        "start": start.isoformat(),
+        "end": end.isoformat(),
+        "jump_threshold": -0.10,
+        "year_hours": YEAR_HOURS,
+        "shrinkage_pseudo_counts": PRIOR_STRENGTH,
+        "weekend_gap_prior_usd_per_1k": WEEKEND_PRIOR_USD_PER_1K,
+        "note": (
+            "raw is the unshrunk sample fit and is not copied into initialize "
+            "when the sample has no -10% jump. operational is what a deployment "
+            "should pass. LiteSVM tests pin the spec priors so the pricing "
+            "vectors stay fixed."
+        ),
+        "symbols": symbols,
+    }
+    root = Path(__file__).resolve().parents[1]
+    out = root / "config" / "jump-params.json"
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_text(json.dumps(doc, indent=2) + "\n")
+    print(f"wrote {out}")
+    for symbol, entry in symbols.items():
+        op = entry.get("operational", {})
+        jumps = entry.get("jumps_beyond_10pct", "n/a")
+        print(
+            f"{symbol}: jumps={jumps} "
+            f"lambda={op.get('lambda_per_year')} mu={op.get('mu_excess_usd_per_1k')}"
+        )
+
+
+if __name__ == "__main__":
+    main()

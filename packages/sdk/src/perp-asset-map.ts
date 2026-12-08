@@ -74,10 +74,48 @@ export function findListed(data: Uint8Array, symbol: string): ListedMarket | und
   return decodePerpAssetMap(data).find((m) => m.symbol === symbol);
 }
 
-export async function fetchPerpAssetMap(connection: Connection, address: PublicKey = PERP_ASSET_MAP_MAINNET): Promise<ListedMarket[]> {
-  const account = await connection.getAccountInfo(address, "confirmed");
-  if (!account) throw new Error("perp asset map missing");
-  return decodePerpAssetMap(account.data);
+const DEFAULT_ATTEMPTS = 4;
+const DEFAULT_TIMEOUT_MS = 20_000;
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+/** Drop RPC URLs so a Helius key in the endpoint cannot land in a log. */
+export function redactRpc(error: unknown): string {
+  const raw = error instanceof Error ? error.message : String(error);
+  return raw.replace(/https?:\/\/\S+/g, "<rpc>");
+}
+
+/**
+ * Read and decode the PerpAssetMap. Helius often takes 8–12s on this ~1.6 MB
+ * account and sometimes drops the socket. Four tries, exponential backoff,
+ * and a 20s cap on each try.
+ */
+export async function fetchPerpAssetMap(
+  connection: Connection,
+  address: PublicKey = PERP_ASSET_MAP_MAINNET,
+  opts: { attempts?: number; timeoutMs?: number } = {},
+): Promise<ListedMarket[]> {
+  const attempts = opts.attempts ?? DEFAULT_ATTEMPTS;
+  const timeoutMs = opts.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+  let last = "unknown";
+  for (let i = 0; i < attempts; i++) {
+    if (i > 0) await sleep(400 * 3 ** (i - 1));
+    try {
+      const account = await Promise.race([
+        connection.getAccountInfo(address, "confirmed"),
+        sleep(timeoutMs).then(() => {
+          throw new Error(`timeout after ${timeoutMs}ms`);
+        }),
+      ]);
+      if (!account) throw new Error("perp asset map missing");
+      return decodePerpAssetMap(account.data);
+    } catch (error) {
+      last = redactRpc(error);
+    }
+  }
+  throw new Error(`perp asset map read failed after ${attempts} tries: ${last}`);
 }
 
 /** Quote lots per base lot, matching the program's ticks * tick_size. */

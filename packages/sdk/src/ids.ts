@@ -11,6 +11,7 @@ export const TOKEN_PROGRAM_ID = new PublicKey("TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9
 export const ASSOCIATED_TOKEN_PROGRAM_ID = new PublicKey("ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL");
 export const CLOCK_SYSVAR = new PublicKey("SysvarC1ock11111111111111111111111111111111");
 export const SYSTEM_PROGRAM_ID = SystemProgram.programId;
+export const BPF_LOADER_UPGRADEABLE_PROGRAM_ID = new PublicKey("BPFLoaderUpgradeab1e11111111111111111111111");
 
 export const TAG_INITIALIZE = 0;
 export const TAG_INIT_MARKET = 1;
@@ -26,9 +27,9 @@ export const TAG_STAGE = 10;
 export const TAG_EXECUTE = 11;
 export const TAG_REFUND = 12;
 
-export const CONFIG_SIZE = 272;
+export const CONFIG_SIZE = 340;
 export const VAULT_SIZE = 176;
-export const MARKET_SIZE = 160;
+export const MARKET_SIZE = 176;
 export const POSITION_SIZE = 168;
 export const PENDING_SIZE = 232;
 export const VOL_SLOTS = 168;

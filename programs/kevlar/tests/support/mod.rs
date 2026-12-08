@@ -1,6 +1,8 @@
 //! Shared LiteSVM harness. Phoenix programs are the real mainnet BPF builds.
 //! The product program is the cargo-build-sbf artifact; nothing here is mocked.
 
+pub mod export;
+
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Mutex, MutexGuard};
@@ -91,7 +93,8 @@ pub struct World {
     pub unix: i64,
 }
 
-pub fn world(max_position: u64, vault_deposit: u64) -> World {
+/// Phoenix exchange, master trader, and funded user. No Kevlar instructions.
+pub fn boot() -> World {
     let guard = WORLD_LOCK.lock().unwrap_or_else(|err| err.into_inner());
     // set_var / remove_var are unsafe on the host toolchain that compiles these tests.
     // CI=true disables mainnet BPF loading inside phoenix-rise-litesvm-test.
@@ -253,21 +256,8 @@ pub fn world(max_position: u64, vault_deposit: u64) -> World {
         unix,
     };
 
-    w.send(w.ix_initialize(max_position), "payer", "initialize");
-    w.send(
-        vec![
-            create_associated_token_account_idempotent_ix(w.ctx.signer_pubkey("payer"), user, lp_mint)
-                .unwrap()
-                .into(),
-        ],
-        "payer",
-        "lp-ata",
-    );
-    w.mint_collateral(user_usdc, vault_deposit + 5_000_000_000);
-
     for (i, symbol) in SYMBOLS.iter().enumerate() {
         let sub = (i as u8) + 1;
-        let sym = symbol16(symbol);
         let listed = w.listed(symbol);
         let asset = listed.asset_id.to_le_bytes();
         let (market, _) = Pubkey::find_program_address(&[b"market", &asset], &program);
@@ -290,11 +280,36 @@ pub fn world(max_position: u64, vault_deposit: u64) -> World {
                 tick: listed.tick_size,
             },
         );
-        let m = w.markets.get(*symbol).unwrap();
-        let ix = w.ix_init_market(m, &sym);
-        w.send(ix, "payer", &format!("init-{symbol}"));
     }
 
+    w
+}
+
+pub fn world(max_position: u64, vault_deposit: u64) -> World {
+    let mut w = boot();
+    let user = w.user;
+    let user_usdc = w.user_usdc;
+    let lp_mint = w.lp_mint;
+    w.send(w.ix_initialize(max_position), "payer", "initialize");
+    w.send(
+        vec![
+            create_associated_token_account_idempotent_ix(w.ctx.signer_pubkey("payer"), user, lp_mint)
+                .unwrap()
+                .into(),
+        ],
+        "payer",
+        "lp-ata",
+    );
+    w.mint_collateral(user_usdc, vault_deposit + 5_000_000_000);
+    let symbols: Vec<String> = SYMBOLS.iter().map(|s| (*s).to_string()).collect();
+    for symbol in &symbols {
+        let sym = symbol16(symbol);
+        let ix = {
+            let m = w.markets.get(symbol).unwrap();
+            w.ix_init_market(m, &sym)
+        };
+        w.send(ix, "payer", &format!("init-{symbol}"));
+    }
     w.send(w.ix_deposit(vault_deposit), "taker-0", "vault-deposit");
     w
 }

@@ -17,6 +17,7 @@ import {
   findListed,
   gapPda,
   KEVLAR_PROGRAM_ID,
+  MARKET_MAGIC,
   MARKET_SIZE,
   markQpl,
   POSITION_SIZE,
@@ -65,6 +66,14 @@ function pk(s: string): PublicKey {
   return new PublicKey(s);
 }
 
+/** Vault and market accounts are both 176 bytes, so a dataSize scan is not a market list. */
+export function isMarketAccount(data: Uint8Array): boolean {
+  if (data.length < 8) return false;
+  let magic = 0n;
+  for (let i = 0; i < 8; i += 1) magic |= BigInt(data[i]!) << (8n * BigInt(i));
+  return magic === MARKET_MAGIC;
+}
+
 export async function runCycle(cfg: KeeperConfig): Promise<CycleResult> {
   const programId = cfg.programId ?? KEVLAR_PROGRAM_ID;
   const clock = await readClock(cfg.connection);
@@ -93,6 +102,7 @@ export async function runCycle(cfg: KeeperConfig): Promise<CycleResult> {
   const decoded = new Map<string, ReturnType<typeof decodeMarket>>();
   const snaps = [];
   for (const row of marketRows) {
+    if (!isMarketAccount(row.account.data)) continue;
     const market = decodeMarket(row.account.data);
     decoded.set(row.pubkey.toBase58(), market);
     const vol = await cfg.connection.getAccountInfo(volPda(market.assetId, programId)[0], "confirmed");
@@ -188,6 +198,7 @@ export async function runCycle(cfg: KeeperConfig): Promise<CycleResult> {
       `hourly:${m.symbol}`,
       withBudget(recordHourlyIx({
         payer: cfg.payer.publicKey,
+        config: configPda(programId)[0],
         market: pk(m.market),
         vol: volPda(market.assetId, programId)[0],
         map: mapKey,
@@ -201,6 +212,7 @@ export async function runCycle(cfg: KeeperConfig): Promise<CycleResult> {
       `gap:${m.symbol}`,
       withBudget(recordGapIx({
         payer: cfg.payer.publicKey,
+        config: configPda(programId)[0],
         market: pk(m.market),
         gap: gapPda(market.assetId, programId)[0],
         map: mapKey,
@@ -245,7 +257,7 @@ export async function runCycle(cfg: KeeperConfig): Promise<CycleResult> {
       flightBuilder: pk(w.flightBuilder),
       gti,
       atb,
-      args: { slippageBps: 500, gtiCount: gti.length, atbCount: atb.length },
+      args: { slippageBps: 100, gtiCount: gti.length, atbCount: atb.length },
       nonce: pos.nonce,
     };
     const ix = kind === "settle" ? settleIx(body) : tailIx(body);

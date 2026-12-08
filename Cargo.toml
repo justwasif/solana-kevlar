@@ -1,0 +1,14 @@
+[workspace]
+resolver = "2"
+members  = ["crates/kevlar-math", "programs/kevlar"]
+
+[workspace.package]
+edition = "2024"
+version = "0.1.0"
+license = "MIT"
+
+[profile.release]
+# Thin LTO: fat LTO blows the 15 GB laptop during cargo-build-sbf.
+lto             = "thin"
+codegen-units   = 1
+overflow-checks = true

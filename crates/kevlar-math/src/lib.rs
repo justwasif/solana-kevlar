@@ -25,7 +25,12 @@ pub const ALPHA_TAIL: i128 = SCALE / 10;
 pub const BETA_UTIL: i128 = SCALE / 4;
 pub const STOP_BPS: u32 = 3_500;
 pub const FUNDING_APR_BPS: u32 = 1_500;
+/// 25 points from a 10% floor down to the 35% stop, plus the gap buffer.
 pub const TAIL_LIABILITY_BPS: u32 = 3_000;
+/// Gap-through past the stop, from −35% to −40%. Spec §6.
+pub const GAP_BUFFER_BPS: u32 = 500;
+/// Widest mark band `initialize` may store. 200 bps is 2%.
+pub const MAX_SLIPPAGE_BPS: u16 = 200;
 pub const LOG_RETURN_CLAMP: i128 = 150_000_000_000; // 0.15
 
 pub const SINGLE_MARKET_BPS: u32 = 3_500;
@@ -128,12 +133,50 @@ pub fn floor_micro(notional_micro: u64, floor_bps: u32) -> Result<u64, MathError
     u64::try_from(v).map_err(|_| MathError::Overflow)
 }
 
-pub fn tail_liability_micro(notional_micro: u64) -> Result<u64, MathError> {
+/// Dollar tail the vault can pay: `(stop − floor) + gap buffer`, in bps of notional.
+/// A 10% floor is 3,000 bps. A 1 bp floor is just under 4,000 bps.
+pub fn liability_bps(floor_bps: u32, stop_bps: u32) -> Result<u32, MathError> {
+    if stop_bps <= floor_bps {
+        return Err(MathError::Domain);
+    }
+    let bps = (stop_bps as u64)
+        .checked_sub(floor_bps as u64)
+        .and_then(|v| v.checked_add(GAP_BUFFER_BPS as u64))
+        .ok_or(MathError::Overflow)?;
+    u32::try_from(bps).map_err(|_| MathError::Overflow)
+}
+
+pub fn tail_liability_micro(notional_micro: u64, floor_bps: u32, stop_bps: u32) -> Result<u64, MathError> {
+    let bps = liability_bps(floor_bps, stop_bps)?;
     let v = (notional_micro as u128)
-        .checked_mul(TAIL_LIABILITY_BPS as u128)
+        .checked_mul(bps as u128)
         .and_then(|v| v.checked_div(10_000))
         .ok_or(MathError::Overflow)?;
     u64::try_from(v).map_err(|_| MathError::Overflow)
+}
+
+/// Notional counted in the §6 caps. `0.30 × risk` equals the dollar tail, so a
+/// 10% floor counts 1:1 and a tiny floor counts more than its raw notional.
+pub fn risk_notional(notional_micro: u64, floor_bps: u32, stop_bps: u32) -> Result<u64, MathError> {
+    let bps = liability_bps(floor_bps, stop_bps)? as u128;
+    let v = (notional_micro as u128)
+        .checked_mul(bps)
+        .and_then(|v| v.checked_div(TAIL_LIABILITY_BPS as u128))
+        .ok_or(MathError::Overflow)?;
+    u64::try_from(v).map_err(|_| MathError::Overflow)
+}
+
+/// True when `price` sits within `bps` of `mark`, both sides, and is non-zero.
+pub fn price_within_bps(price: u64, mark: u64, bps: u16) -> bool {
+    if price == 0 || mark == 0 || bps > 10_000 {
+        return false;
+    }
+    let price = price as u128;
+    let mark = mark as u128;
+    let bps = bps as u128;
+    let lo = mark * (10_000 - bps) / 10_000;
+    let hi = mark * (10_000 + bps) / 10_000;
+    price >= lo && price <= hi
 }
 
 pub fn p_min_micro(notional_micro: u64, tenor: Tenor) -> Result<i128, MathError> {
@@ -458,27 +501,89 @@ pub struct Payout {
     pub unused_reserve_micro: u64,
 }
 
+/// One funding charge. Positive funding is taken from the reserve first and
+/// only the excess reduces the floor. Negative funding (the trader receives)
+/// is added once. The result errors instead of truncating above `u64::MAX`.
 pub fn settle_payout(
     floor_micro: u64,
     reserve_micro: u64,
     pnl: i128,
     funding: i128,
     bounty_cap: u64,
-) -> Payout {
-    let net = pnl - funding;
-    let floor = floor_micro as i128;
-    let user_from_floor = (floor + net).max(0) as u64;
-    let vault_pnl = (floor + net).min(0);
-    let bounty = bounty_cap.min(reserve_micro);
-    let reserve_left = reserve_micro.saturating_sub(bounty);
-    let funding_cost = funding.max(0) as u64;
-    let unused = reserve_left.saturating_sub(funding_cost);
-    Payout {
-        user_micro: user_from_floor.saturating_add(unused),
-        vault_pnl_micro: vault_pnl,
-        bounty_micro: bounty,
-        unused_reserve_micro: unused,
+) -> Result<Payout, MathError> {
+    let floor = i128::from(floor_micro);
+    let reserve = i128::from(reserve_micro);
+    let bounty = i128::from(bounty_cap).min(reserve).max(0);
+    let after_bounty = reserve - bounty;
+    let funding_pos = funding.max(0);
+    let from_reserve = funding_pos.min(after_bounty);
+    let from_floor = funding_pos - from_reserve;
+    let received = (-funding).max(0);
+    let user_i = floor
+        .checked_add(pnl)
+        .and_then(|v| v.checked_sub(from_floor))
+        .and_then(|v| v.checked_add(received))
+        .ok_or(MathError::Overflow)?;
+    let user_from_floor = user_i.max(0);
+    if user_from_floor > i128::from(u64::MAX) {
+        return Err(MathError::Overflow);
     }
+    let unused = after_bounty - from_reserve;
+    if unused < 0 || unused > i128::from(u64::MAX) {
+        return Err(MathError::Overflow);
+    }
+    let user_micro = u64::try_from(user_from_floor)
+        .map_err(|_| MathError::Overflow)?
+        .checked_add(unused as u64)
+        .ok_or(MathError::Overflow)?;
+    Ok(Payout {
+        user_micro,
+        vault_pnl_micro: user_i.min(0),
+        bounty_micro: bounty as u64,
+        unused_reserve_micro: unused as u64,
+    })
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LevTier {
+    pub upper_bound: u64,
+    pub max_leverage: u64,
+}
+
+/// Phoenix `LeverageTiers::get_leverage_constant`, in integers.
+/// Size past the last tier is 1×. The first tier is used as-is; later tiers
+/// interpolate from the previous bound.
+pub fn leverage_for_size(tiers: &[LevTier; 4], size: u64) -> u64 {
+    for (i, tier) in tiers.iter().enumerate() {
+        if tier.upper_bound == 0 {
+            continue;
+        }
+        if size <= tier.upper_bound {
+            let here = tier.max_leverage.max(1);
+            if i == 0 {
+                return here;
+            }
+            let prev = tiers[i - 1];
+            if prev.upper_bound == 0 {
+                return here;
+            }
+            return interpolate_leverage(prev.upper_bound, prev.max_leverage.max(1), tier.upper_bound, here, size).max(1);
+        }
+    }
+    1
+}
+
+fn interpolate_leverage(x1: u64, y1: u64, x2: u64, y2: u64, x: u64) -> u64 {
+    if x1 >= x2 || y1 == y2 || x <= x1 {
+        return y1;
+    }
+    if x >= x2 {
+        return y2;
+    }
+    let dx = i128::from(x2 - x1);
+    let dy = i128::from(y2) - i128::from(y1);
+    let y = i128::from(y1) + dy * i128::from(x - x1) / dx;
+    if y <= 0 { 1 } else { y as u64 }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -735,7 +840,12 @@ pub fn margin_top_up(effective_collateral: i64, initial_margin: u64, max_leverag
     if equity >= required {
         0
     } else {
-        (required - equity) as u64
+        let gap = required - equity;
+        if gap >= i128::from(u64::MAX) {
+            u64::MAX
+        } else {
+            gap as u64
+        }
     }
 }
 
@@ -837,19 +947,81 @@ mod tests {
     fn payout_splits_floor_and_tail() {
         let floor = 100u64;
         let reserve = 10u64;
-        let flat = settle_payout(floor, reserve, 0, 0, 0);
+        let flat = settle_payout(floor, reserve, 0, 0, 0).unwrap();
         assert_eq!(flat.user_micro, 110);
         assert_eq!(flat.vault_pnl_micro, 0);
 
-        let loss_inside = settle_payout(floor, reserve, -40, 0, 0);
+        let loss_inside = settle_payout(floor, reserve, -40, 0, 0).unwrap();
         assert_eq!(loss_inside.user_micro, 70);
         assert_eq!(loss_inside.vault_pnl_micro, 0);
 
-        let tail = settle_payout(floor, reserve, -150, 0, 5);
+        let tail = settle_payout(floor, reserve, -150, 0, 5).unwrap();
         assert_eq!(tail.bounty_micro, 5);
         assert_eq!(tail.unused_reserve_micro, 5);
         assert_eq!(tail.user_micro, 5);
         assert_eq!(tail.vault_pnl_micro, -50);
+    }
+
+    #[test]
+    fn funding_is_charged_once_from_the_reserve() {
+        // F = 100, reserve = 10, flat price, funding = 8. One charge leaves
+        // the user 102. Subtracting funding from the floor and the reserve
+        // would leave 94.
+        let once = settle_payout(100, 10, 0, 8, 0).unwrap();
+        assert_eq!(once.user_micro, 102);
+        assert_eq!(once.vault_pnl_micro, 0);
+        assert_eq!(once.unused_reserve_micro, 2);
+
+        let excess = settle_payout(100, 10, 0, 100, 0).unwrap();
+        assert_eq!(excess.user_micro, 10);
+        assert_eq!(excess.unused_reserve_micro, 0);
+
+        let received = settle_payout(100, 10, 0, -4, 0).unwrap();
+        assert_eq!(received.user_micro, 114);
+        assert_eq!(received.vault_pnl_micro, 0);
+    }
+
+    #[test]
+    fn settle_payout_rejects_u64_overflow() {
+        let err = settle_payout(u64::MAX, 0, i128::from(u64::MAX), 0, 0);
+        assert_eq!(err, Err(MathError::Overflow));
+    }
+
+    #[test]
+    fn tiny_floor_locks_the_wider_tail() {
+        let notional = 1_000_000u64;
+        let standard = tail_liability_micro(notional, 1_000, 3_500).unwrap();
+        assert_eq!(standard, notional * 3_000 / 10_000);
+        let tiny = tail_liability_micro(notional, 1, 3_500).unwrap();
+        assert_eq!(tiny, notional * (3_500 - 1 + 500) / 10_000);
+        assert!(tiny > standard);
+        assert_eq!(risk_notional(notional, 1_000, 3_500).unwrap(), notional);
+        assert!(risk_notional(notional, 1, 3_500).unwrap() > notional);
+    }
+
+    #[test]
+    fn leverage_steps_down_with_size() {
+        let tiers = [
+            LevTier { upper_bound: 1_000, max_leverage: 20 },
+            LevTier { upper_bound: 10_000, max_leverage: 10 },
+            LevTier { upper_bound: 100_000, max_leverage: 5 },
+            LevTier { upper_bound: u32::MAX as u64, max_leverage: 1 },
+        ];
+        assert_eq!(leverage_for_size(&tiers, 100), 20);
+        assert_eq!(leverage_for_size(&tiers, 1_000), 20);
+        let mid = leverage_for_size(&tiers, 5_500);
+        assert!(mid < 20 && mid > 10, "interpolated {mid}");
+        assert_eq!(leverage_for_size(&tiers, 10_000), 10);
+        assert_eq!(leverage_for_size(&tiers, u64::MAX), 1);
+    }
+
+    #[test]
+    fn price_band_rejects_a_dislocated_fill() {
+        assert!(price_within_bps(100, 100, 200));
+        assert!(price_within_bps(102, 100, 200));
+        assert!(!price_within_bps(160, 100, 200));
+        assert!(!price_within_bps(1, 100, 200));
+        assert!(!price_within_bps(0, 100, 200));
     }
 
     #[test]

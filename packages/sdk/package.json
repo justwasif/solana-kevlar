@@ -5,7 +5,17 @@
   "type": "module",
   "main": "./src/index.ts",
   "exports": {
-    ".": "./src/index.ts"
+    ".": "./src/index.ts",
+    "./pricing": "./src/pricing.ts",
+    "./accounts": "./src/accounts.ts",
+    "./pdas": "./src/pdas.ts",
+    "./ids": "./src/ids.ts",
+    "./perp": "./src/perp-asset-map.ts",
+    "./phoenix": "./src/phoenix-api.ts",
+    "./instructions": "./src/instructions.ts",
+    "./alt": "./src/alt.ts",
+    "./fork": "./src/fork.ts",
+    "./codec": "./src/codec.ts"
   },
   "scripts": {
     "test": "node --import tsx --test --test-concurrency=1 test/*.test.ts"

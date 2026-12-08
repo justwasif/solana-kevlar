@@ -2,10 +2,11 @@
 //! (`gti`, then `atb`) follow the prefix. See `docs/PROGRESS.md`.
 
 use kevlar_math::{
-    Bucket, CapReject, MathError, QuoteInput, Side as MathSide, Tenor, VolAcc, bucket_of_symbol,
-    check_caps, clamp_price, clamp_vol, equity_session_open, floor_micro, funding_paid,
-    funding_reserve_micro, margin_top_up, new_gross, quote, realized_pnl,
-    settle_payout, spans_closed_session, tail_liability_micro, utilization,
+    Bucket, CapReject, LevTier, MathError, QuoteInput, Side as MathSide, Tenor, VolAcc,
+    bucket_of_symbol, check_caps, clamp_price, clamp_vol, equity_session_open, floor_micro,
+    funding_paid, funding_reserve_micro, leverage_for_size, margin_top_up, new_gross,
+    price_within_bps, quote, realized_pnl, risk_notional, settle_payout, spans_closed_session,
+    tail_liability_micro, utilization, MAX_SLIPPAGE_BPS,
 };
 use pinocchio::account_info::AccountInfo;
 use pinocchio::instruction::Seed;
@@ -40,9 +41,17 @@ const TAG_REFUND: u8 = 12;
 const HOUR_GAP_SECS: i64 = 3300;
 const PENDING_SLOTS: u64 = 30;
 const DEFAULT_STALENESS: u32 = 60;
-const DEFAULT_BOUNTY: u64 = 50_000;
+const MAX_STALENESS: u32 = 7 * 24 * 60 * 60;
+const DEFAULT_SLIPPAGE: u16 = 100;
+const MAX_BOUNTY: u64 = 1_000_000;
+const MAX_BUILDER_FEE: u16 = 200;
 const MARGIN_NUM: u128 = 55;
 const MARGIN_DEN: u128 = 100;
+/// BPFLoaderUpgradeab1e11111111111111111111111
+const BPF_LOADER_UPGRADEABLE: [u8; 32] = [
+    2, 168, 246, 145, 78, 136, 161, 176, 226, 16, 21, 62, 247, 99, 174, 43, 0, 194, 185, 61, 22,
+    193, 36, 210, 192, 83, 122, 16, 4, 128, 0, 0,
+];
 
 pub fn process(accounts: &[AccountInfo], data: &[u8]) -> ProgramResult {
     let (tag, rest) = data.split_first().ok_or_else(|| fail(KevlarError::InvalidInstruction))?;
@@ -76,11 +85,12 @@ enum CloseKind {
 }
 
 fn initialize(accounts: &[AccountInfo], args: &InitializeArgs) -> ProgramResult {
-    let [payer, config_ai, vault_ai, token_ai, lp_ai, usdc, system, token_program, trader_ai] =
-        need(accounts, 9)?;
+    let [payer, config_ai, vault_ai, token_ai, lp_ai, usdc, system, token_program, trader_ai, program_ai, program_data, map_ai, builder_ai] =
+        need(accounts, 13)?;
     signer(payer)?;
     system_ok(system)?;
     token_ok(token_program)?;
+    require_upgrade_authority(program_ai, program_data, payer)?;
     if args.max_position_notional == 0
         || args.launch_sigma_crypto <= 0
         || args.launch_sigma_equity <= 0
@@ -88,8 +98,34 @@ fn initialize(accounts: &[AccountInfo], args: &InitializeArgs) -> ProgramResult 
         || args.lambda_crypto < 0
         || args.lambda_equity < 0
         || args.lambda_fx < 0
+        || args.mu_crypto < 0
+        || args.mu_equity < 0
+        || args.mu_fx < 0
+        || args.weekend_gap_per_1k < 0
+        || args.crank_bounty > MAX_BOUNTY
+        || args.staleness_secs > MAX_STALENESS
     {
         return Err(fail(KevlarError::Math));
+    }
+    let slippage = if args.max_slippage_bps == 0 {
+        DEFAULT_SLIPPAGE
+    } else {
+        args.max_slippage_bps
+    };
+    if slippage == 0 || slippage > MAX_SLIPPAGE_BPS {
+        return Err(fail(KevlarError::Slippage));
+    }
+    let builder_fee = if args.max_builder_fee_bps == 0 {
+        100
+    } else {
+        args.max_builder_fee_bps
+    };
+    if builder_fee == 0 || builder_fee > MAX_BUILDER_FEE {
+        return Err(fail(KevlarError::Math));
+    }
+    usdc_mint_ok(usdc)?;
+    if map_ai.owner().as_ref() != phoenix_rise::ix::constants::PHOENIX_PROGRAM_ID.as_ref() {
+        return Err(fail(KevlarError::Phoenix));
     }
     let (config_key, config_bump) = pda::config_pda();
     let (vault_key, vault_bump) = pda::vault_pda();
@@ -142,6 +178,10 @@ fn initialize(accounts: &[AccountInfo], args: &InitializeArgs) -> ProgramResult 
         lp_mint: key_bytes(&lp_key),
         trader: key_bytes(&trader_key),
         parent_trader: phoenix::parent_trader(&trader_key),
+        perp_asset_map: key_bytes(map_ai.key()),
+        max_slippage_bps: slippage,
+        max_builder_fee_bps: builder_fee,
+        builder_authority: key_bytes(builder_ai.key()),
     };
     let vault = Vault {
         bump: vault_bump,
@@ -189,6 +229,7 @@ fn init_market(accounts: &[AccountInfo], args: &InitMarketArgs) -> ProgramResult
     system_ok(system)?;
     phoenix_ok(phoenix_ai)?;
     let mut config = load_config(config_ai)?;
+    authenticate_map(&config, map_ai)?;
     same_key(trader_ai, &pubkey_from(config.trader))?;
     if parent_ai.key().as_ref() != config.parent_trader.as_ref() {
         return Err(fail(KevlarError::InvalidAccount));
@@ -268,6 +309,8 @@ fn init_market(accounts: &[AccountInfo], args: &InitMarketArgs) -> ProgramResult
         gross_long: 0,
         gross_short: 0,
         max_leverage: listed.max_leverage.max(1),
+        risk_long: 0,
+        risk_short: 0,
     };
     state::write_account(market_ai, &market.pack())?;
     config.next_subaccount = sub + 1;
@@ -354,12 +397,13 @@ fn vault_withdraw(accounts: &[AccountInfo], args: &AmountArgs) -> ProgramResult 
 }
 
 fn record_hourly(accounts: &[AccountInfo]) -> ProgramResult {
-    let [payer, market_ai, vol_ai, map_ai] = need(accounts, 4)?;
+    let [payer, config_ai, market_ai, vol_ai, map_ai] = need(accounts, 5)?;
     signer(payer)?;
+    let config = load_config(config_ai)?;
     let market = load_market(market_ai)?;
     same_vol(&market, vol_ai)?;
     let clock = clock()?;
-    let (ticks, _slot, _cum) = read_market_mark(map_ai, market.asset_id)?;
+    let (ticks, _slot, _cum) = read_market_mark(&config, map_ai, market.asset_id)?;
     let price = mul_price(ticks, market.tick_size)?;
     let mut data = vol_ai
         .try_borrow_mut_data()
@@ -394,15 +438,16 @@ fn record_hourly(accounts: &[AccountInfo]) -> ProgramResult {
 }
 
 fn record_gap(accounts: &[AccountInfo]) -> ProgramResult {
-    let [payer, market_ai, gap_ai, map_ai] = need(accounts, 4)?;
+    let [payer, config_ai, market_ai, gap_ai, map_ai] = need(accounts, 5)?;
     signer(payer)?;
+    let config = load_config(config_ai)?;
     let market = load_market(market_ai)?;
     if market.bucket != Bucket::Equity as u8 {
         return Err(fail(KevlarError::GapNotEquity));
     }
     let (gap_key, _) = pda::gap_pda(market.asset_id);
     same_key(gap_ai, &gap_key)?;
-    let (ticks, _, _) = read_market_mark(map_ai, market.asset_id)?;
+    let (ticks, _, _) = read_market_mark(&config, map_ai, market.asset_id)?;
     let price = mul_price(ticks, market.tick_size)?;
     let now = clock()?.unix_timestamp;
     let day = now.div_euclid(86_400);
@@ -441,6 +486,7 @@ struct Terms {
     expiry_ts: i64,
     bucket: u8,
     floor_bps: u32,
+    slip: u16,
 }
 
 fn open(accounts: &[AccountInfo], args: &OpenArgs) -> ProgramResult {
@@ -452,15 +498,37 @@ fn open(accounts: &[AccountInfo], args: &OpenArgs) -> ProgramResult {
     let mut market = load_market(ctx.market)?;
     check_trade_accounts(&config, &vault, &market, &ctx)?;
     let terms = underwrite(&config, &vault, &market, ctx.vol, ctx.gap, ctx.map, args, true)?;
-    reserve_oi(&mut vault, &mut market, args.side, terms.notional)?;
+    reserve_oi(&mut vault, &mut market, args.side, terms.notional, terms.floor_bps)?;
     pull_user(&ctx, &config, terms.floor, terms.premium, terms.reserve)?;
     book_open(&mut vault, terms.premium, terms.floor, terms.reserve, terms.margin);
+    post_margin(&ctx, &config, terms.margin)?;
+    let fill = place(
+        &ctx,
+        &market,
+        args.side,
+        args.base_lots,
+        terms.limit_ticks,
+        args.client_order_id(),
+        &config,
+    )?;
+    require_full_fill(&fill, args.base_lots, &market, args.side, terms.limit_ticks)?;
+    require_band(fill.qpl, terms.mark_qpl, terms.slip)?;
+    let actual = mul_notional(args.base_lots, fill.qpl)?;
+    let (_floor, premium, reserve, refund) =
+        shrink_to_fill(&mut vault, &mut market, args.side, &terms, actual)?;
+    if refund > 0 {
+        transfer_vault(
+            ctx.vault_token,
+            ctx.usdc,
+            ctx.user_usdc,
+            ctx.trader,
+            refund,
+            config.trader_bump,
+        )?;
+    }
     state::write_account(ctx.vault, &vault.pack())?;
     state::write_account(ctx.market, &market.pack())?;
-    post_margin(&ctx, &config, terms.margin)?;
-    let fill = place(&ctx, &market, args.side, args.base_lots, terms.limit_ticks, args.client_order_id(), config.trader_bump)?;
-    require_full_fill(&fill, args.base_lots, &market, args.side, terms.limit_ticks)?;
-    top_up_after_open(&ctx, &config, &market)?;
+    top_up_after_open(&ctx, &config, &market, args.base_lots)?;
     let (pos_key, pos_bump) = pda::position_pda(ctx.user.key(), ctx.market.key(), args.nonce);
     same_key(ctx.position, &pos_key)?;
     let nonce_le = args.nonce.to_le_bytes();
@@ -484,11 +552,11 @@ fn open(accounts: &[AccountInfo], args: &OpenArgs) -> ProgramResult {
         owner: user_b,
         market: market_b,
         base_lots: args.base_lots,
-        notional: terms.notional,
+        notional: actual,
         p_open: fill.qpl,
         cum_funding_open: terms.cum,
-        premium: terms.premium,
-        funding_reserve: terms.reserve,
+        premium,
+        funding_reserve: reserve,
         margin_posted: terms.margin,
         open_ts: terms.open_ts,
         expiry_ts: terms.expiry_ts,
@@ -530,7 +598,7 @@ fn stage_open(accounts: &[AccountInfo], args: &OpenArgs) -> ProgramResult {
     let (mkey, _) = pda::market_pda(market.asset_id);
     same_key(market_ai, &mkey)?;
     let terms = underwrite(&config, &vault, &market, vol_ai, gap_ai, map_ai, args, true)?;
-    reserve_oi(&mut vault, &mut market, args.side, terms.notional)?;
+    reserve_oi(&mut vault, &mut market, args.side, terms.notional, terms.floor_bps)?;
     let decimals = token::mint_decimals(usdc)?;
     let pay = terms
         .floor
@@ -597,24 +665,56 @@ fn execute_fill(accounts: &[AccountInfo], args: &PendingArgs) -> ProgramResult {
     }
     check_exec_accounts(&config, &vault, &market, &ctx)?;
     let mut vault_m = vault;
+    let mut market_m = market;
     vault_m.margin_posted = vault_m
         .margin_posted
         .checked_add(pending.margin)
         .ok_or_else(|| fail(KevlarError::Overflow))?;
-    state::write_account(ctx.vault, &vault_m.pack())?;
     post_margin_exec(&ctx, &config, pending.margin)?;
     let client = ((pending.client_hi as u128) << 64) | pending.client_lo as u128;
     let fill = place_exec(
         &ctx,
-        &market,
+        &market_m,
         pending.side,
         pending.base_lots,
         pending.limit_ticks,
         client,
-        config.trader_bump,
+        &config,
     )?;
-    require_full_fill(&fill, pending.base_lots, &market, pending.side, pending.limit_ticks)?;
-    top_up_exec(&ctx, &config, &market)?;
+    require_full_fill(&fill, pending.base_lots, &market_m, pending.side, pending.limit_ticks)?;
+    require_band(fill.qpl, pending.mark_qpl, config.max_slippage_bps)?;
+    let actual = mul_notional(pending.base_lots, fill.qpl)?;
+    let staged = Terms {
+        notional: pending.notional,
+        mark_qpl: pending.mark_qpl,
+        limit_ticks: pending.limit_ticks,
+        premium: pending.premium,
+        floor: pending.floor_micro,
+        reserve: pending.reserve,
+        margin: pending.margin,
+        cum: pending.cum_funding,
+        open_ts: pending.open_ts,
+        expiry_ts: pending.expiry_ts,
+        bucket: pending.bucket,
+        floor_bps: pending.floor_bps,
+        slip: config.max_slippage_bps,
+    };
+    let (_floor, premium, reserve, refund) =
+        shrink_to_fill(&mut vault_m, &mut market_m, pending.side, &staged, actual)?;
+    if refund > 0 {
+        token_owned_by(ctx.user_usdc, ctx.usdc.key(), &pubkey_from(pending.owner))?;
+        transfer_vault(
+            ctx.vault_token,
+            ctx.usdc,
+            ctx.user_usdc,
+            ctx.trader,
+            refund,
+            config.trader_bump,
+        )?;
+    }
+    state::write_account(ctx.vault, &vault_m.pack())?;
+    state::write_account(ctx.market, &market_m.pack())?;
+    top_up_exec(&ctx, &config, &market_m, pending.base_lots)?;
     let owner = pubkey_from(pending.owner);
     let (pos_key, pos_bump) = pda::position_pda(&owner, ctx.market.key(), pending.nonce);
     same_key(ctx.position, &pos_key)?;
@@ -637,11 +737,11 @@ fn execute_fill(accounts: &[AccountInfo], args: &PendingArgs) -> ProgramResult {
         owner: pending.owner,
         market: pending.market,
         base_lots: pending.base_lots,
-        notional: pending.notional,
+        notional: actual,
         p_open: fill.qpl,
         cum_funding_open: pending.cum_funding,
-        premium: pending.premium,
-        funding_reserve: pending.reserve,
+        premium,
+        funding_reserve: reserve,
         margin_posted: pending.margin,
         open_ts: pending.open_ts,
         expiry_ts: pending.expiry_ts,
@@ -678,7 +778,7 @@ fn refund_pending(accounts: &[AccountInfo], args: &PendingArgs) -> ProgramResult
         return Err(fail(KevlarError::InvalidAccount));
     }
     token_owned_by(user_usdc, usdc.key(), &pubkey_from(pending.owner))?;
-    release_oi(&mut vault, &mut market, pending.side, pending.notional)?;
+    release_oi(&mut vault, &mut market, pending.side, pending.notional, pending.floor_bps)?;
     vault.total_assets = vault.total_assets.saturating_sub(pending.premium);
     vault.user_escrow = vault
         .user_escrow
@@ -709,7 +809,7 @@ fn close(accounts: &[AccountInfo], args: &CloseArgs, kind: CloseKind) -> Program
         return Err(fail(KevlarError::InvalidAccount));
     }
     check_close_accounts(&config, &vault, &market, &ctx)?;
-    let (ticks, mark_slot, cum) = read_market_mark(ctx.map, market.asset_id)?;
+    let (ticks, mark_slot, cum) = read_market_mark(&config, ctx.map, market.asset_id)?;
     let mark_qpl = mul_price(ticks, market.tick_size)?;
     let now = clock()?;
     match kind {
@@ -735,7 +835,11 @@ fn close(accounts: &[AccountInfo], args: &CloseArgs, kind: CloseKind) -> Program
         }
     }
     let side = phoenix::close_side(position.side)?;
-    let limit = phoenix::limit_ticks(ticks, args.slippage_bps, side_is_bid(position.side == 1))?;
+    let slip = match kind {
+        CloseKind::Early => bound_slippage(&config, args.slippage_bps)?,
+        CloseKind::Settle | CloseKind::Tail => crank_slippage(&config),
+    };
+    let limit = phoenix::limit_ticks(ticks, slip, side_is_bid(position.side == 1))?;
     let fill = place_close(
         &ctx,
         &market,
@@ -743,27 +847,22 @@ fn close(accounts: &[AccountInfo], args: &CloseArgs, kind: CloseKind) -> Program
         position.base_lots,
         limit,
         args.client_order_id(),
-        config.trader_bump,
+        &config,
     )?;
     require_full_fill_close(&fill, position.base_lots)?;
+    require_band(fill.qpl, mark_qpl, slip)?;
     if matches!(kind, CloseKind::Early) && !above_floor(&position, fill.qpl, cum) {
         return Err(fail(KevlarError::FloorBreached));
     }
-    rebalance_after_close(&ctx, &config, &mut vault, &market)?;
+    rebalance_after_close(&ctx, &config, &mut vault, &market, position.base_lots)?;
     let pnl = realized_pnl(math_side(position.side)?, position.base_lots, position.p_open, fill.qpl);
     let funding = funding_paid(math_side(position.side)?, position.base_lots, position.cum_funding_open, cum);
     let floor = floor_micro(position.notional, position.floor_bps).map_err(math_err)?;
     let bounty_cap = match kind {
-        CloseKind::Tail => {
-            if config.crank_bounty == 0 {
-                DEFAULT_BOUNTY
-            } else {
-                config.crank_bounty
-            }
-        }
+        CloseKind::Tail => config.crank_bounty,
         _ => 0,
     };
-    let payout = settle_payout(floor, position.funding_reserve, pnl, funding, bounty_cap);
+    let payout = settle_payout(floor, position.funding_reserve, pnl, funding, bounty_cap).map_err(math_err)?;
     if payout.user_micro > 0 {
         token_owned_by(ctx.user_usdc, ctx.usdc.key(), &pubkey_from(position.owner))?;
         transfer_vault(
@@ -788,10 +887,15 @@ fn close(accounts: &[AccountInfo], args: &CloseArgs, kind: CloseKind) -> Program
             config.trader_bump,
         )?;
     }
-    release_oi(&mut vault, &mut market, position.side, position.notional)?;
-    vault.user_escrow = vault
-        .user_escrow
-        .saturating_sub(floor.saturating_add(position.funding_reserve));
+    release_oi(&mut vault, &mut market, position.side, position.notional, position.floor_bps)?;
+    let escrow = floor.saturating_add(position.funding_reserve);
+    vault.user_escrow = vault.user_escrow.saturating_sub(escrow);
+    let paid = payout.user_micro.saturating_add(payout.bounty_micro);
+    let beyond = paid.saturating_sub(escrow.min(paid));
+    // Profit paid from the token account is still inside Phoenix whenever the
+    // withdraw did not return it. Rebalance already reduced margin_posted by
+    // whatever cash did come back, so the whole excess is the missing piece.
+    vault.margin_posted = vault.margin_posted.saturating_add(beyond);
     if payout.vault_pnl_micro < 0 {
         vault.total_assets = vault
             .total_assets
@@ -892,6 +996,7 @@ struct ExecCtx<'a> {
     vault_token: &'a AccountInfo,
     pending: &'a AccountInfo,
     position: &'a AccountInfo,
+    user_usdc: &'a AccountInfo,
     usdc: &'a AccountInfo,
     phoenix: &'a AccountInfo,
     hawkeye: &'a AccountInfo,
@@ -909,6 +1014,7 @@ struct ExecCtx<'a> {
     flight_global: &'a AccountInfo,
     flight_builder: &'a AccountInfo,
     token_program: &'a AccountInfo,
+    system: &'a AccountInfo,
     gti: &'a [AccountInfo],
     atb: &'a [AccountInfo],
     all: &'a [AccountInfo],
@@ -916,7 +1022,7 @@ struct ExecCtx<'a> {
 
 impl<'a> ExecCtx<'a> {
     fn load(accounts: &'a [AccountInfo], gti_n: u8, atb_n: u8) -> Result<Self, ProgramError> {
-        const N: usize = 25;
+        const N: usize = 26;
         let (gti, atb) = tail(accounts, N, gti_n, atb_n)?;
         Ok(Self {
             payer: &accounts[0],
@@ -926,6 +1032,7 @@ impl<'a> ExecCtx<'a> {
             vault_token: &accounts[4],
             pending: &accounts[5],
             position: &accounts[6],
+            user_usdc: &accounts[7],
             usdc: &accounts[9],
             phoenix: &accounts[10],
             hawkeye: &accounts[11],
@@ -943,6 +1050,7 @@ impl<'a> ExecCtx<'a> {
             flight_global: &accounts[23],
             flight_builder: &accounts[24],
             token_program: &accounts[8],
+            system: &accounts[25],
             gti,
             atb,
             all: accounts,
@@ -1047,16 +1155,18 @@ fn underwrite(
         _ => return Err(fail(KevlarError::BucketNotAllowed)),
     };
     let now = clock()?;
-    let (ticks, mark_slot, cum) = read_market_mark(map_ai, market.asset_id)?;
+    let (ticks, mark_slot, cum) = read_market_mark(config, map_ai, market.asset_id)?;
     check_stale(now.slot, mark_slot, config.staleness_secs)?;
     if check_session && bucket == Bucket::Equity && !equity_session_open(now.unix_timestamp) {
         return Err(fail(KevlarError::SessionClosed));
     }
+    let slip = bound_slippage(config, args.slippage_bps)?;
     let mark_qpl = mul_price(ticks, market.tick_size)?;
-    let notional = mul_notional(args.base_lots, mark_qpl)?;
-    let (long, short, new_g) = new_gross(market.gross_long, market.gross_short, side, notional);
-    let _ = (long, short);
-    let delta = new_g.saturating_sub(market.gross());
+    let high_qpl = band_high(mark_qpl, slip)?;
+    let notional = mul_notional(args.base_lots, high_qpl)?;
+    let risk = risk_notional(notional, args.floor_bps, STOP_BPS).map_err(math_err)?;
+    let (_, _, new_g) = new_gross(market.risk_long, market.risk_short, side, risk);
+    let delta = new_g.saturating_sub(market.risk_long.max(market.risk_short));
     let bucket_after = bucket_value(vault, market.bucket).saturating_add(delta);
     let global_after = vault.global_g().saturating_add(delta);
     check_caps(
@@ -1102,7 +1212,7 @@ fn underwrite(
     let reserve = funding_reserve_micro(notional, tenor.seconds()).map_err(math_err)?;
     let margin = u64::try_from(notional as u128 * MARGIN_NUM / MARGIN_DEN)
         .map_err(|_| fail(KevlarError::Overflow))?;
-    let limit_ticks = phoenix::limit_ticks(ticks, args.slippage_bps, args.side == 0)?;
+    let limit_ticks = phoenix::limit_ticks(ticks, slip, args.side == 0)?;
     Ok(Terms {
         notional,
         mark_qpl,
@@ -1116,6 +1226,7 @@ fn underwrite(
         expiry_ts: end,
         bucket: market.bucket,
         floor_bps: args.floor_bps,
+        slip,
     })
 }
 
@@ -1168,7 +1279,12 @@ fn observed_gap(gap_ai: &AccountInfo) -> Result<Option<i64>, ProgramError> {
     if n == 0 {
         Ok(None)
     } else {
-        Ok(Some((sum / n) as i64))
+        let avg = sum / n;
+        if avg < 0 || avg > i128::from(i64::MAX) {
+            Ok(None)
+        } else {
+            Ok(Some(avg as i64))
+        }
     }
 }
 
@@ -1184,14 +1300,24 @@ fn jump_params(config: &Config, bucket: Bucket) -> (i128, i128, i64) {
     }
 }
 
-fn reserve_oi(vault: &mut Vault, market: &mut Market, side: u8, notional: u64) -> ProgramResult {
+fn reserve_oi(
+    vault: &mut Vault,
+    market: &mut Market,
+    side: u8,
+    notional: u64,
+    floor_bps: u32,
+) -> ProgramResult {
     let math = math_side(side)?;
-    let (long, short, new_g) = new_gross(market.gross_long, market.gross_short, math, notional);
-    let delta = new_g.saturating_sub(market.gross());
+    let (long, short, _) = new_gross(market.gross_long, market.gross_short, math, notional);
     market.gross_long = long;
     market.gross_short = short;
+    let risk = risk_notional(notional, floor_bps, STOP_BPS).map_err(math_err)?;
+    let (risk_long, risk_short, new_g) = new_gross(market.risk_long, market.risk_short, math, risk);
+    let delta = new_g.saturating_sub(market.risk_long.max(market.risk_short));
+    market.risk_long = risk_long;
+    market.risk_short = risk_short;
     add_bucket(vault, market.bucket, delta);
-    let liab = tail_liability_micro(notional).map_err(math_err)?;
+    let liab = tail_liability_micro(notional, floor_bps, STOP_BPS).map_err(math_err)?;
     vault.locked_liability = vault
         .locked_liability
         .checked_add(liab)
@@ -1199,16 +1325,28 @@ fn reserve_oi(vault: &mut Vault, market: &mut Market, side: u8, notional: u64) -
     Ok(())
 }
 
-fn release_oi(vault: &mut Vault, market: &mut Market, side: u8, notional: u64) -> ProgramResult {
-    let old = market.gross();
+fn release_oi(
+    vault: &mut Vault,
+    market: &mut Market,
+    side: u8,
+    notional: u64,
+    floor_bps: u32,
+) -> ProgramResult {
     if side == 0 {
         market.gross_long = market.gross_long.saturating_sub(notional);
     } else {
         market.gross_short = market.gross_short.saturating_sub(notional);
     }
-    let delta = old.saturating_sub(market.gross());
+    let risk = risk_notional(notional, floor_bps, STOP_BPS).unwrap_or(0);
+    let old = market.risk_long.max(market.risk_short);
+    if side == 0 {
+        market.risk_long = market.risk_long.saturating_sub(risk);
+    } else {
+        market.risk_short = market.risk_short.saturating_sub(risk);
+    }
+    let delta = old.saturating_sub(market.risk_long.max(market.risk_short));
     sub_bucket(vault, market.bucket, delta);
-    let liab = tail_liability_micro(notional).unwrap_or(0);
+    let liab = tail_liability_micro(notional, floor_bps, STOP_BPS).unwrap_or(0);
     vault.locked_liability = vault.locked_liability.saturating_sub(liab);
     Ok(())
 }
@@ -1271,7 +1409,7 @@ fn place(
     base_lots: u64,
     limit: u64,
     client: u128,
-    bump: u8,
+    config: &Config,
 ) -> Result<Fill, ProgramError> {
     let refs = refs_of(ctx.all);
     phoenix::flight_ioc(
@@ -1295,7 +1433,9 @@ fn place(
         base_lots,
         limit,
         client,
-        bump,
+        config.trader_bump,
+        &config.builder_authority,
+        config.max_builder_fee_bps,
     )
 }
 
@@ -1306,7 +1446,7 @@ fn place_exec(
     base_lots: u64,
     limit: u64,
     client: u128,
-    bump: u8,
+    config: &Config,
 ) -> Result<Fill, ProgramError> {
     let _ = market;
     let refs = refs_of(ctx.all);
@@ -1331,7 +1471,9 @@ fn place_exec(
         base_lots,
         limit,
         client,
-        bump,
+        config.trader_bump,
+        &config.builder_authority,
+        config.max_builder_fee_bps,
     )
 }
 
@@ -1342,7 +1484,7 @@ fn place_close(
     base_lots: u64,
     limit: u64,
     client: u128,
-    bump: u8,
+    config: &Config,
 ) -> Result<Fill, ProgramError> {
     let _ = market;
     let refs = refs_of(ctx.all);
@@ -1367,16 +1509,19 @@ fn place_close(
         base_lots,
         limit,
         client,
-        bump,
+        config.trader_bump,
+        &config.builder_authority,
+        config.max_builder_fee_bps,
     )
 }
 
-fn top_up_after_open(ctx: &OpenCtx, config: &Config, market: &Market) -> ProgramResult {
+fn top_up_after_open(ctx: &OpenCtx, config: &Config, market: &Market, base_lots: u64) -> ProgramResult {
     let view = phoenix::view_margin(ctx.hawkeye, ctx.phoenix, ctx.global, ctx.gti, ctx.atb, ctx.map, ctx.child)?;
+    let lev = leverage_of(config, ctx.map, market.asset_id, base_lots)?;
     let top = margin_top_up(
         view.effective_collateral_quote_lots,
         view.initial_margin_quote_lots,
-        market.max_leverage.max(1),
+        lev,
     );
     if top == 0 {
         return Ok(());
@@ -1387,12 +1532,13 @@ fn top_up_after_open(ctx: &OpenCtx, config: &Config, market: &Market) -> Program
     state::write_account(ctx.vault, &vault.pack())
 }
 
-fn top_up_exec(ctx: &ExecCtx, config: &Config, market: &Market) -> ProgramResult {
+fn top_up_exec(ctx: &ExecCtx, config: &Config, market: &Market, base_lots: u64) -> ProgramResult {
     let view = phoenix::view_margin(ctx.hawkeye, ctx.phoenix, ctx.global, ctx.gti, ctx.atb, ctx.map, ctx.child)?;
+    let lev = leverage_of(config, ctx.map, market.asset_id, base_lots)?;
     let top = margin_top_up(
         view.effective_collateral_quote_lots,
         view.initial_margin_quote_lots,
-        market.max_leverage.max(1),
+        lev,
     );
     if top == 0 {
         return Ok(());
@@ -1408,6 +1554,7 @@ fn rebalance_after_close(
     config: &Config,
     vault: &mut Vault,
     market: &Market,
+    base_lots: u64,
 ) -> ProgramResult {
     let view = phoenix::view_margin(
         ctx.hawkeye,
@@ -1418,10 +1565,11 @@ fn rebalance_after_close(
         ctx.map,
         ctx.child,
     )?;
+    let lev = leverage_of(config, ctx.map, market.asset_id, base_lots)?;
     let top = margin_top_up(
         view.effective_collateral_quote_lots,
         view.initial_margin_quote_lots,
-        market.max_leverage.max(1),
+        lev,
     );
     if top > 0 {
         phoenix::deposit(
@@ -1443,7 +1591,7 @@ fn rebalance_after_close(
     let withdraw_amt = if view.position_count == 0 {
         view.withdrawable_collateral_quote_lots
     } else if top == 0 {
-        let required = (view.initial_margin_quote_lots as u128) * (market.max_leverage.max(1) as u128) / 2;
+        let required = (view.initial_margin_quote_lots as u128) * (lev as u128) / 2;
         let equity = view.effective_collateral_quote_lots.max(0) as u128;
         let excess = equity.saturating_sub(required).min(u64::MAX as u128) as u64;
         excess.min(view.withdrawable_collateral_quote_lots)
@@ -1557,6 +1705,7 @@ fn check_trade_accounts(config: &Config, vault: &Vault, market: &Market, ctx: &O
 
 fn check_exec_accounts(config: &Config, vault: &Vault, market: &Market, ctx: &ExecCtx) -> ProgramResult {
     token_ok(ctx.token_program)?;
+    system_ok(ctx.system)?;
     phoenix_ok(ctx.phoenix)?;
     same_key(ctx.trader, &pubkey_from(config.trader))?;
     same_key(ctx.vault, &pubkey_from(config.vault))?;
@@ -1694,11 +1843,147 @@ fn cap_err(err: CapReject) -> ProgramError {
     }
 }
 
-fn read_market_mark(map: &AccountInfo, asset_id: u32) -> Result<(u64, u64, i64), ProgramError> {
+fn read_market_mark(config: &Config, map: &AccountInfo, asset_id: u32) -> Result<(u64, u64, i64), ProgramError> {
+    authenticate_map(config, map)?;
     let data = map
         .try_borrow_data()
         .map_err(|_| fail(KevlarError::InvalidAccount))?;
     market_view::read_mark(&data, asset_id)
+}
+
+fn authenticate_map(config: &Config, map: &AccountInfo) -> ProgramResult {
+    if map.key().as_ref() != config.perp_asset_map.as_ref()
+        || map.owner().as_ref() != phoenix_rise::ix::constants::PHOENIX_PROGRAM_ID.as_ref()
+    {
+        return Err(fail(KevlarError::InvalidAccount));
+    }
+    Ok(())
+}
+
+fn leverage_of(config: &Config, map: &AccountInfo, asset_id: u32, base_lots: u64) -> Result<u64, ProgramError> {
+    authenticate_map(config, map)?;
+    let data = map
+        .try_borrow_data()
+        .map_err(|_| fail(KevlarError::InvalidAccount))?;
+    let raw = market_view::leverage_tiers(&data, asset_id)?;
+    let tiers = [
+        LevTier { upper_bound: raw[0].0, max_leverage: raw[0].1 },
+        LevTier { upper_bound: raw[1].0, max_leverage: raw[1].1 },
+        LevTier { upper_bound: raw[2].0, max_leverage: raw[2].1 },
+        LevTier { upper_bound: raw[3].0, max_leverage: raw[3].1 },
+    ];
+    Ok(leverage_for_size(&tiers, base_lots).max(1))
+}
+
+fn bound_slippage(config: &Config, requested: u16) -> Result<u16, ProgramError> {
+    if requested == 0 || requested > config.max_slippage_bps || config.max_slippage_bps > MAX_SLIPPAGE_BPS {
+        Err(fail(KevlarError::Slippage))
+    } else {
+        Ok(requested)
+    }
+}
+
+fn crank_slippage(config: &Config) -> u16 {
+    if config.max_slippage_bps == 0 || config.max_slippage_bps > MAX_SLIPPAGE_BPS {
+        DEFAULT_SLIPPAGE
+    } else {
+        config.max_slippage_bps
+    }
+}
+
+fn band_high(mark_qpl: u64, bps: u16) -> Result<u64, ProgramError> {
+    let v = (mark_qpl as u128)
+        .checked_mul(10_000 + bps as u128)
+        .ok_or_else(|| fail(KevlarError::Overflow))?
+        / 10_000;
+    u64::try_from(v).map_err(|_| fail(KevlarError::Overflow))
+}
+
+fn require_band(price: u64, mark: u64, bps: u16) -> ProgramResult {
+    if price_within_bps(price, mark, bps) {
+        Ok(())
+    } else {
+        Err(fail(KevlarError::Slippage))
+    }
+}
+
+fn shrink_to_fill(
+    vault: &mut Vault,
+    market: &mut Market,
+    side: u8,
+    terms: &Terms,
+    actual_notional: u64,
+) -> Result<(u64, u64, u64, u64), ProgramError> {
+    if actual_notional == 0 || actual_notional > terms.notional {
+        return Err(fail(KevlarError::Slippage));
+    }
+    let seconds = u64::try_from(terms.expiry_ts.saturating_sub(terms.open_ts)).unwrap_or(0);
+    let floor = floor_micro(actual_notional, terms.floor_bps).map_err(math_err)?;
+    let reserve = funding_reserve_micro(actual_notional, seconds).map_err(math_err)?;
+    let premium = u64::try_from(
+        (terms.premium as u128)
+            .checked_mul(actual_notional as u128)
+            .and_then(|v| v.checked_div(terms.notional as u128))
+            .ok_or_else(|| fail(KevlarError::Overflow))?,
+    )
+    .map_err(|_| fail(KevlarError::Overflow))?;
+    if floor > terms.floor || reserve > terms.reserve || premium > terms.premium {
+        return Err(fail(KevlarError::Math));
+    }
+    release_oi(vault, market, side, terms.notional, terms.floor_bps)?;
+    reserve_oi(vault, market, side, actual_notional, terms.floor_bps)?;
+    let floor_back = terms.floor - floor;
+    let reserve_back = terms.reserve - reserve;
+    let premium_back = terms.premium - premium;
+    vault.user_escrow = vault.user_escrow.saturating_sub(floor_back.saturating_add(reserve_back));
+    vault.total_assets = vault.total_assets.saturating_sub(premium_back);
+    let refund = floor_back.saturating_add(premium_back).saturating_add(reserve_back);
+    Ok((floor, premium, reserve, refund))
+}
+
+fn require_upgrade_authority(
+    program: &AccountInfo,
+    program_data: &AccountInfo,
+    signer: &AccountInfo,
+) -> ProgramResult {
+    if program.key().as_ref() != crate::ID.as_ref() || program.owner().as_ref() != BPF_LOADER_UPGRADEABLE.as_ref() {
+        return Err(fail(KevlarError::InvalidAccount));
+    }
+    let pdata = program
+        .try_borrow_data()
+        .map_err(|_| fail(KevlarError::InvalidAccount))?;
+    if pdata.len() < 36 || u32::from_le_bytes(pdata[0..4].try_into().unwrap()) != 2 {
+        return Err(fail(KevlarError::InvalidAccount));
+    }
+    if program_data.key().as_ref() != &pdata[4..36] {
+        return Err(fail(KevlarError::InvalidAccount));
+    }
+    drop(pdata);
+    if program_data.owner().as_ref() != BPF_LOADER_UPGRADEABLE.as_ref() {
+        return Err(fail(KevlarError::InvalidAccount));
+    }
+    let pd = program_data
+        .try_borrow_data()
+        .map_err(|_| fail(KevlarError::InvalidAccount))?;
+    if pd.len() < 45 || u32::from_le_bytes(pd[0..4].try_into().unwrap()) != 3 || pd[12] != 1 {
+        return Err(fail(KevlarError::NotOwner));
+    }
+    if signer.key().as_ref() != &pd[13..45] {
+        Err(fail(KevlarError::NotOwner))
+    } else {
+        Ok(())
+    }
+}
+
+fn usdc_mint_ok(mint: &AccountInfo) -> ProgramResult {
+    let data = mint
+        .try_borrow_data()
+        .map_err(|_| fail(KevlarError::InvalidMint))?;
+    if data.len() < 82 || data[44] != 6 || data[45] != 1 {
+        Err(fail(KevlarError::InvalidMint))
+    } else {
+        Ok(())
+    }
 }
 
 fn mul_price(ticks: u64, tick_size: u64) -> Result<u64, ProgramError> {
@@ -1718,6 +2003,8 @@ fn same_vol(market: &Market, vol_ai: &AccountInfo) -> ProgramResult {
 
 fn load_config(account: &AccountInfo) -> Result<Config, ProgramError> {
     owned(account)?;
+    let (key, _) = pda::config_pda();
+    same_key(account, &key)?;
     let data = account
         .try_borrow_data()
         .map_err(|_| fail(KevlarError::InvalidAccount))?;

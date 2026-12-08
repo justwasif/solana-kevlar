@@ -7,6 +7,9 @@ node_modules/
 .next/
 out/
 dist/
+playwright-report/
+test-results/
+blob-report/
 *.tsbuildinfo
 fixtures/cache/
 scripts/*.so

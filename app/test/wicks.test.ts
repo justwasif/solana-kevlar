@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
-import type { Bar } from "../lib/candles.ts";
+import { statQuote, type Bar } from "../lib/candles.ts";
 import { detectWicks } from "../lib/wicks.ts";
 
 function bar(t: number, o: number, h: number, l: number, c: number): Bar {
@@ -55,5 +55,15 @@ describe("detectWicks", () => {
     const found = detectWicks(bars, { drawdown: 0.1, tenorSec: DAY, limit: 8 });
     assert.equal(found.length, 1);
     assert.equal(found[0]?.low, 70);
+  });
+});
+
+describe("statQuote", () => {
+  it("turns a marketStatsV2 percent into a fraction and a day-over-day change", () => {
+    const quote = statQuote(59.78, 61.22, 10.257611241217798);
+    assert.ok(quote.change24h != null && Math.abs(quote.change24h - (59.78 - 61.22) / 61.22) < 1e-12);
+    assert.ok(quote.fundingApr != null && Math.abs(quote.fundingApr - 0.10257611241217798) < 1e-12);
+    assert.equal(statQuote(0, 1, 10).change24h, null);
+    assert.equal(statQuote(1, 1, Number.NaN).fundingApr, null);
   });
 });

@@ -6,7 +6,7 @@ mod support;
 
 use kevlar::state::{STATUS_OPEN, STATUS_SETTLED, STATUS_TAILED};
 use kevlar_math::{clamp_price, equity_session_open, funding_paid, Side};
-use support::{world, World, FRIDAY_CLOSE_UNIX, MONDAY_REOPEN_UNIX, SATURDAY_UNIX, SESSION_UNIX};
+use support::{boot, world, world_with, World, FRIDAY_CLOSE_UNIX, MONDAY_REOPEN_UNIX, SATURDAY_UNIX, SESSION_UNIX};
 
 fn flow() -> World {
     world(10_000_000_000, 1_000_000_000)
@@ -163,12 +163,28 @@ fn every_cap_rejects() {
     w.expect(reject, "taker-0", "cap bucket");
     w.close_early("EURUSD", eur_nonce);
 
-    let g_sol = w.lots_at_most("SOL", assets * 30 / 100);
-    let g_btc = w.lots_at_most("BTC", assets * 20 / 100);
-    let g_nvda = w.lots_at_most("NVDA", assets * 30 / 100);
-    let (_, a) = w.open("SOL", g_sol, 0);
-    let (_, b) = w.open("BTC", g_btc, 0);
-    let args = w.open_args(g_nvda, 0);
+    // Caps price the high side of the slippage band, then shrink to the fill.
+    // Size SOL+BTC so that sum stays inside the 50% crypto bucket even at the
+    // high side, and NVDA so the global cap still trips if those fills print
+    // at the low side of the band. BTC's tick is coarse, so 30/20/30 does not.
+    let worst = |symbol: &str| w.qpl(symbol) * 10_100 / 10_000;
+    let low = |symbol: &str| w.qpl(symbol) * 9_900 / 10_000;
+    let crypto_cap = assets * 50 / 100;
+    let single_cap = assets * 35 / 100;
+    let global_cap = assets * 75 / 100;
+    let btc_lots = (crypto_cap / 2).min(single_cap) / worst("BTC");
+    let btc_high = btc_lots * worst("BTC");
+    let sol_lots = (crypto_cap - btc_high).min(single_cap) / worst("SOL");
+    let sol_high = sol_lots * worst("SOL");
+    assert!(sol_lots > 0 && btc_lots > 0);
+    assert!(sol_high + btc_high <= crypto_cap);
+    let carried = sol_lots * low("SOL") + btc_lots * low("BTC");
+    assert!(carried < global_cap);
+    let nvda_lots = (global_cap - carried) / worst("NVDA") + 2;
+    assert!(nvda_lots * worst("NVDA") <= single_cap);
+    let (_, a) = w.open("SOL", sol_lots, 0);
+    let (_, b) = w.open("BTC", btc_lots, 0);
+    let args = w.open_args(nvda_lots, 0);
     let reject = w.ix_open("NVDA", &args);
     w.expect(reject, "taker-0", "cap global");
     w.close_early("SOL", a);
@@ -237,9 +253,8 @@ fn funding_reduces_the_payout() {
     w.close_early("SOL", nonce);
     let flat = w.token(&w.user_usdc) as i128 - user0 as i128;
 
-    // Accrue funding while the position is open. The charge stays inside the
-    // 24h reserve, so both settle_payout deductions (floor net and leftover
-    // reserve) are visible in the token-account delta.
+    // Positive funding is taken once, from the reserve. The flat close is the
+    // baseline; the funded close should be short by about one charge.
     let user1 = w.token(&w.user_usdc);
     let (pos2, nonce2) = w.open("SOL", 10, 0);
     let cum_open = w.position_state(&pos2).cum_funding_open;
@@ -251,8 +266,8 @@ fn funding_reduces_the_payout() {
     let charge = funding_paid(Side::Long, 10, cum_open, cum_open + delta);
     let diff = flat - funded;
     assert!(
-        (diff - 2 * charge).abs() < 1_000,
-        "payout diff {diff} charge {charge} (settle_payout subtracts funding twice)"
+        (diff - charge).abs() < 1_000,
+        "payout diff {diff} charge {charge} (funding is charged once)"
     );
 }
 
@@ -380,6 +395,163 @@ fn equity_session_gates_the_open() {
     w.set_unix(SESSION_UNIX);
     let (_p, nonce) = w.open("NVDA", 2, 0);
     w.close_early("NVDA", nonce);
+}
+
+#[test]
+fn wide_open_slippage_is_rejected() {
+    let mut w = flow();
+    let mut args = w.open_args(5, 0);
+    args.slippage_bps = 6_000;
+    let reject = w.ix_open("SOL", &args);
+    w.expect(reject, "taker-0", "slippage");
+}
+
+#[test]
+fn fill_stays_inside_the_mark_band() {
+    let mut w = flow();
+    let (position, nonce) = w.open("SOL", 10, 0);
+    let pos = w.position_state(&position);
+    let mark = w.qpl("SOL");
+    let lo = mark * 9_800 / 10_000;
+    let hi = mark * 10_200 / 10_000;
+    assert!(
+        pos.p_open >= lo && pos.p_open <= hi,
+        "fill {} outside band of mark {}",
+        pos.p_open,
+        mark
+    );
+    assert_eq!(pos.notional, pos.base_lots * pos.p_open);
+    w.close_early("SOL", nonce);
+}
+
+#[test]
+fn fake_perp_asset_map_is_rejected() {
+    let mut w = flow();
+    let mut ix = w.ix_hourly("SOL");
+    ix[1].accounts[4] = solana_instruction::AccountMeta::new_readonly(w.vault, false);
+    w.expect(ix, "payer", "invalid account");
+}
+
+#[test]
+fn hawkeye_program_must_be_the_real_one() {
+    let mut w = flow();
+    let args = w.open_args(5, 0);
+    let mut ix = w.ix_open("SOL", &args);
+    ix[1].accounts[14] = solana_instruction::AccountMeta::new_readonly(w.phoenix, false);
+    w.expect(ix, "taker-0", "hawkeye program");
+}
+
+#[test]
+fn initialize_requires_the_upgrade_authority() {
+    let mut w = boot();
+    w.expect(w.ix_initialize(1_000_000_000), "payer", "not owner");
+    w.grant_upgrade_authority();
+    let mut args = w.init_args(1_000_000_000);
+    args.mu_crypto = -1;
+    w.expect(w.ix_initialize_args(args), "payer", "math");
+    args = w.init_args(1_000_000_000);
+    args.crank_bounty = u64::MAX;
+    w.expect(w.ix_initialize_args(args), "payer", "math");
+    w.send(w.ix_initialize(1_000_000_000), "payer", "initialize");
+}
+
+#[test]
+fn tiny_floor_locks_the_wider_tail() {
+    let mut w = flow();
+    let mut args = w.open_args(10, 0);
+    args.floor_bps = 1;
+    w.send(w.ix_open("SOL", &args), "taker-0", "tiny-floor");
+    let market = w.market_state("SOL");
+    let lock = w.vault_state().locked_liability;
+    let expect = market.gross_long * 3_999 / 10_000;
+    assert!(
+        (lock as i128 - expect as i128).abs() < 20,
+        "lock {lock} expected about {expect}"
+    );
+    let risk = market.gross_long as u128 * 3_999 / 3_000;
+    assert!(
+        (market.risk_long as i128 - risk as i128).abs() < 20,
+        "risk {} expected about {risk}",
+        market.risk_long
+    );
+}
+
+#[test]
+fn settled_profit_keeps_the_nav_identity() {
+    let mut w = flow();
+    let (pos_a, nonce_a) = w.open("SOL", 10, 0);
+    let (_pos_b, _nonce_b) = w.open("SOL", 10, 0);
+    w.move_price("SOL", w.price_usd("SOL") * 1.10);
+    let expiry = w.position_state(&pos_a).expiry_ts;
+    w.set_unix(expiry + 60);
+    w.settle("SOL", nonce_a);
+    let vault = w.vault_state();
+    let token = w.token(&w.vault_token) as i128;
+    let rhs = vault.total_assets as i128 + vault.user_escrow as i128 - vault.margin_posted as i128;
+    assert!(
+        (token - rhs).abs() < 5,
+        "token {token} vs assets+escrow-margin {rhs}"
+    );
+}
+
+#[test]
+fn zero_crank_bounty_pays_nothing() {
+    let mut w = world_with(10_000_000_000, 1_000_000_000, 0);
+    let (position, nonce) = w.open("SOL", 10, 0);
+    let bounty_before = w.token(&w.bounty);
+    w.move_price("SOL", w.price_usd("SOL") * 0.50);
+    w.tail("SOL", nonce);
+    assert_eq!(w.position_state(&position).status, STATUS_TAILED);
+    assert_eq!(w.token(&w.bounty), bounty_before);
+}
+
+#[test]
+fn foreign_builder_is_rejected() {
+    let mut w = flow();
+    let args = w.open_args(5, 0);
+    let mut ix = w.ix_open("SOL", &args);
+    ix[1].accounts[24] = solana_instruction::AccountMeta::new_readonly(w.user, false);
+    w.expect(ix, "taker-0", "builder");
+}
+
+#[test]
+fn builder_fee_above_the_cap_is_rejected() {
+    let mut w = flow();
+    // setup_flight_builder registers fee 0 under a 100 bps Flight cap.
+    assert_eq!(w.builder_fee(), 0);
+    w.set_builder_fee(500);
+    let args = w.open_args(5, 0);
+    w.expect(w.ix_open("SOL", &args), "taker-0", "builder fee");
+}
+
+#[test]
+fn margin_uses_the_tier_for_the_size() {
+    let mut w = flow();
+    let data = w.ctx.account_data(&w.map);
+    let asset = w.mkt("SOL").asset_id;
+    let raw = kevlar::market_view::leverage_tiers(&data, asset).expect("tiers");
+    let tiers = [
+        kevlar_math::LevTier { upper_bound: raw[0].0, max_leverage: raw[0].1 },
+        kevlar_math::LevTier { upper_bound: raw[1].0, max_leverage: raw[1].1 },
+        kevlar_math::LevTier { upper_bound: raw[2].0, max_leverage: raw[2].1 },
+        kevlar_math::LevTier { upper_bound: raw[3].0, max_leverage: raw[3].1 },
+    ];
+    let small = kevlar_math::leverage_for_size(&tiers, 10);
+    assert_eq!(small, tiers[0].max_leverage.max(1));
+    let (position, nonce) = w.open("SOL", 10, 0);
+    w.close_early("SOL", nonce);
+    let _ = position;
+    if tiers[0].upper_bound > 0 && tiers[0].upper_bound < 50_000 {
+        let lots = tiers[0].upper_bound + 1;
+        let priced = lots.saturating_mul(w.qpl("SOL"));
+        if priced > 0 && priced < 10_000_000_000 {
+            let next = kevlar_math::leverage_for_size(&tiers, lots);
+            assert!(next <= small);
+            let (position, nonce) = w.open("SOL", lots, 0);
+            w.close_early("SOL", nonce);
+            let _ = position;
+        }
+    }
 }
 
 impl World {

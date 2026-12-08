@@ -15,8 +15,10 @@ test("instruction payloads are unpadded borsh", () => {
     maxPositionNotional: 1n,
     stalenessSecs: 3600,
     crankBounty: 1000n,
+    maxSlippageBps: 100,
+    maxBuilderFeeBps: 100,
   });
-  assert.equal(init.length, 1 + 10 * 8 + 8 + 4 + 8);
+  assert.equal(init.length, 1 + 10 * 8 + 8 + 4 + 8 + 2 + 2);
   const open = encodeOpen(6, {
     baseLots: 100n,
     floorBps: 1000,
@@ -67,6 +69,10 @@ test("config decoder reads the packed layout", () => {
     .bytes(lp.toBytes())
     .bytes(trader.toBytes())
     .bytes(parent.toBytes())
+    .bytes(PublicKey.unique().toBytes())
+    .u16(100)
+    .u16(100)
+    .bytes(PublicKey.unique().toBytes())
     .finish();
   const decoded = decodeConfig(packed);
   assert.equal(decoded.stalenessSecs, 3600);

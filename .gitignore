@@ -9,6 +9,7 @@ out/
 dist/
 *.tsbuildinfo
 fixtures/cache/
+scripts/*.so
 
 # secrets and local keys
 .env*

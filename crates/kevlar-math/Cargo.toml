@@ -1,0 +1,13 @@
+[package]
+name    = "kevlar-math"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[features]
+default = ["std"]
+std     = []
+
+[lib]
+path = "src/lib.rs"

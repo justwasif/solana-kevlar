@@ -16,3 +16,4 @@ fixtures/cache/
 keys/
 *.keypair.json
 id.json
+.build-logs/

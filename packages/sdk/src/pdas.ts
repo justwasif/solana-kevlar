@@ -1,11 +1,16 @@
 import { PublicKey } from "@solana/web3.js";
 import {
   ASSOCIATED_TOKEN_PROGRAM_ID,
+  BPF_LOADER_UPGRADEABLE_PROGRAM_ID,
   FLIGHT_PROGRAM_ID,
   KEVLAR_PROGRAM_ID,
   PHOENIX_PROGRAM_ID,
   TOKEN_PROGRAM_ID,
 } from "./ids.ts";
+
+export function programDataPda(program = KEVLAR_PROGRAM_ID): [PublicKey, number] {
+  return PublicKey.findProgramAddressSync([program.toBuffer()], BPF_LOADER_UPGRADEABLE_PROGRAM_ID);
+}
 
 export function configPda(program = KEVLAR_PROGRAM_ID): [PublicKey, number] {
   return PublicKey.findProgramAddressSync([Buffer.from("config")], program);

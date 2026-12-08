@@ -1,0 +1,135 @@
+{
+  "source": "https://perp-api.phoenix.trade",
+  "window_days": 90,
+  "start": "2026-09-09T09:50:52.139992+00:00",
+  "end": "2026-12-08T09:50:52.139992+00:00",
+  "jump_threshold": -0.1,
+  "year_hours": 8760,
+  "shrinkage_pseudo_counts": 8,
+  "weekend_gap_prior_usd_per_1k": 1.2,
+  "note": "raw is the unshrunk sample fit and is not copied into initialize when the sample has no -10% jump. operational is what a deployment should pass. LiteSVM tests pin the spec priors so the pricing vectors stay fixed.",
+  "symbols": {
+    "SOL": {
+      "bucket": "crypto",
+      "candles": 2160,
+      "prior": {
+        "lambda_per_year": 8.0,
+        "mu_excess_usd_per_1k": 45.0
+      },
+      "hourly_returns": 2159,
+      "span_hours": 2159.0,
+      "jumps_beyond_10pct": 0,
+      "worst_hourly_return": -0.069817,
+      "raw": {
+        "lambda_per_year": 0.0,
+        "mu_excess_usd_per_1k": null,
+        "used_as_operational": false
+      },
+      "operational": {
+        "lambda_per_year": 8.0,
+        "mu_excess_usd_per_1k": 45.0,
+        "note": "no -10% hourly print; operational mu is the spec prior"
+      }
+    },
+    "BTC": {
+      "bucket": "crypto",
+      "candles": 2160,
+      "prior": {
+        "lambda_per_year": 8.0,
+        "mu_excess_usd_per_1k": 45.0
+      },
+      "hourly_returns": 2159,
+      "span_hours": 2159.0,
+      "jumps_beyond_10pct": 0,
+      "worst_hourly_return": -0.05156,
+      "raw": {
+        "lambda_per_year": 0.0,
+        "mu_excess_usd_per_1k": null,
+        "used_as_operational": false
+      },
+      "operational": {
+        "lambda_per_year": 8.0,
+        "mu_excess_usd_per_1k": 45.0,
+        "note": "no -10% hourly print; operational mu is the spec prior"
+      }
+    },
+    "NVDA": {
+      "bucket": "equity",
+      "candles": 2160,
+      "prior": {
+        "lambda_per_year": 3.0,
+        "mu_excess_usd_per_1k": 35.0
+      },
+      "hourly_returns": 2159,
+      "span_hours": 2159.0,
+      "jumps_beyond_10pct": 0,
+      "worst_hourly_return": -0.053993,
+      "raw": {
+        "lambda_per_year": 0.0,
+        "mu_excess_usd_per_1k": null,
+        "used_as_operational": false
+      },
+      "operational": {
+        "lambda_per_year": 3.0,
+        "mu_excess_usd_per_1k": 35.0,
+        "note": "no -10% hourly print; operational mu is the spec prior"
+      },
+      "weekend_gap": {
+        "pairs": 13,
+        "raw_mean_adverse_usd_per_1k": 8.3497,
+        "operational_usd_per_1k": 5.626,
+        "note": "shrunk toward the $1.20 prior with 8 pseudo-observations"
+      }
+    },
+    "TSLA": {
+      "bucket": "equity",
+      "candles": 2160,
+      "prior": {
+        "lambda_per_year": 3.0,
+        "mu_excess_usd_per_1k": 35.0
+      },
+      "hourly_returns": 2159,
+      "span_hours": 2159.0,
+      "jumps_beyond_10pct": 0,
+      "worst_hourly_return": -0.078504,
+      "raw": {
+        "lambda_per_year": 0.0,
+        "mu_excess_usd_per_1k": null,
+        "used_as_operational": false
+      },
+      "operational": {
+        "lambda_per_year": 3.0,
+        "mu_excess_usd_per_1k": 35.0,
+        "note": "no -10% hourly print; operational mu is the spec prior"
+      },
+      "weekend_gap": {
+        "pairs": 13,
+        "raw_mean_adverse_usd_per_1k": 11.8313,
+        "operational_usd_per_1k": 7.7813,
+        "note": "shrunk toward the $1.20 prior with 8 pseudo-observations"
+      }
+    },
+    "EURUSD": {
+      "bucket": "fx",
+      "candles": 2160,
+      "prior": {
+        "lambda_per_year": 2.0,
+        "mu_excess_usd_per_1k": 20.0
+      },
+      "hourly_returns": 2159,
+      "span_hours": 2159.0,
+      "jumps_beyond_10pct": 0,
+      "worst_hourly_return": -0.003439,
+      "raw": {
+        "lambda_per_year": 0.0,
+        "mu_excess_usd_per_1k": null,
+        "used_as_operational": false
+      },
+      "operational": {
+        "lambda_per_year": 2.0,
+        "mu_excess_usd_per_1k": 20.0,
+        "note": "no -10% hourly print; operational mu is the spec prior"
+      }
+    }
+  }
+}

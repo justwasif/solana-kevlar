@@ -1,0 +1,8 @@
+packages:
+  - "packages/*"
+  - "keeper"
+
+allowBuilds:
+  bufferutil: true
+  esbuild: true
+  utf-8-validate: true

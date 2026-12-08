@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { useWallet } from "@solana/wallet-adapter-react";
 import { VersionedTransaction } from "@solana/web3.js";
 import { SPEC_PRIORS } from "@kevlar/sdk/ids";
@@ -17,13 +17,25 @@ import {
 import { atomsToUsd, pctFromScaled, usdNumber } from "@/lib/format";
 import { postJson } from "@/lib/client-api";
 import { remember, signAndSend, type UnsignedTx } from "@/lib/send";
+import { Signature } from "./sig";
 import { useSession, useSigner } from "./session";
 
 interface MarketRow {
   symbol: string;
   markUsd: number;
   bucket: string | null;
+  assetClass: string | null;
+  change24h: number | null;
+  fundingApr: number | null;
 }
+function marketKind(market: MarketRow): string {
+  if (market.bucket) return market.bucket;
+  if (market.assetClass === "equities") return "equity";
+  if (market.assetClass === "commodities") return "commodity";
+  if (market.assetClass) return market.assetClass;
+  return "listed";
+}
+
 interface Stats {
   symbol: string;
   change24h: number | null;
@@ -96,6 +108,8 @@ export function Trade() {
   const [error, setError] = useState("");
   const [busy, setBusy] = useState("");
   const [lastSig, setLastSig] = useState("");
+  const [marketsReady, setMarketsReady] = useState(false);
+  const listRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
     let cancel = false;
@@ -106,24 +120,36 @@ export function Trade() {
         if (body.error) setError(body.error);
         setMarkets(body.markets ?? []);
       })
-      .catch((err: unknown) => { if (!cancel) setError(String(err)); });
+      .catch((err: unknown) => { if (!cancel) setError(String(err)); })
+      .finally(() => { if (!cancel) setMarketsReady(true); });
     return () => { cancel = true; };
   }, []);
 
   useEffect(() => {
-    const symbols = ["SOL", "BTC", "ETH", "NVDA", "TSLA", "EURUSD", "GBPUSD", symbol].filter((v, i, a) => a.indexOf(v) === i);
+    if (!symbol) return;
     let cancel = false;
-    fetch(`/api/stats?symbols=${symbols.join(",")}`)
+    fetch(`/api/stats?symbols=${encodeURIComponent(symbol)}`)
       .then((res) => res.json())
       .then((body: { stats?: Stats[] }) => {
         if (cancel) return;
         const next: Record<string, Stats> = {};
         for (const row of body.stats ?? []) next[row.symbol] = row;
-        setStats(next);
+        setStats((prev) => ({ ...prev, ...next }));
       })
       .catch(() => undefined);
     return () => { cancel = true; };
   }, [symbol]);
+
+  useEffect(() => {
+    const root = listRef.current;
+    if (!root) return;
+    const el = root.querySelector<HTMLElement>(`[data-symbol="${symbol}"]`);
+    if (!el) return;
+    const top = el.offsetTop;
+    const bottom = top + el.offsetHeight;
+    if (top < root.scrollTop) root.scrollTop = top;
+    else if (bottom > root.scrollTop + root.clientHeight) root.scrollTop = bottom - root.clientHeight;
+  }, [symbol, markets.length]);
 
   useEffect(() => {
     if (session.network !== "fork") {
@@ -289,10 +315,13 @@ export function Trade() {
     <div className="grid">
       <section className="card">
         <h2>Markets</h2>
-        <p className="muted">Marks are the full mainnet PerpAssetMap. 24h change, funding APR, and σ_RV are loaded for the selected market and for SOL, BTC, ETH, NVDA, TSLA, EURUSD, and GBPUSD.</p>
-        <div className="markets">
+        <p className="muted">Marks, 24h change, and funding APR come from Phoenix for every listed market. σ_RV is the selected market.</p>
+        <div className="markets" ref={listRef}>
+          {!marketsReady && <p className="muted">Loading markets…</p>}
+          {marketsReady && markets.length === 0 && <p className="muted">No markets returned.</p>}
           {markets.map((market) => {
-            const row = stats[market.symbol];
+            const change = market.change24h;
+            const apr = market.fundingApr;
             return (
               <button
                 key={market.symbol}
@@ -305,10 +334,10 @@ export function Trade() {
               >
                 <strong>{market.symbol}</strong>
                 <span className="num">${usdNumber(market.markUsd)}</span>
-                <span className={row?.change24h != null && row.change24h < 0 ? "bad" : "good"}>
-                  {row?.change24h == null ? "—" : `${(row.change24h * 100).toFixed(2)}%`}
+                <span className={change != null && change < 0 ? "bad" : "good"}>
+                  {change == null ? "n/a" : `${(change * 100).toFixed(2)}%`}
                 </span>
-                <span className="muted">{market.bucket ?? "—"} {row?.fundingApr == null ? "" : `· ${(row.fundingApr * 100).toFixed(1)}% APR`}</span>
+                <span className="muted market-meta">{marketKind(market)} · {apr == null ? "funding n/a" : `${(apr * 100).toFixed(1)}% APR`}</span>
               </button>
             );
           })}
@@ -412,7 +441,7 @@ export function Trade() {
         )}
         {busy && <p className="muted">{busy}</p>}
         {error && <p className="error">{error}</p>}
-        {lastSig && <p className="mono" data-testid="last-sig">{lastSig}</p>}
+        {lastSig && <Signature signature={lastSig} testId="last-sig" />}
       </section>
     </div>
   );

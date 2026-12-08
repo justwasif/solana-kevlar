@@ -2,6 +2,7 @@ use phoenix_rise::accounts::trader::{REQUIRED_TRADER_CAPABILITIES, TraderHeader}
 use phoenix_rise::ix::constants::{
     get_spline_collection_address, get_trader_address, PHOENIX_PROGRAM_ID,
 };
+use phoenix_rise::ix::HAWKEYE_PROGRAM_ID;
 use phoenix_rise::ix::cpi::phoenix::{
     PhoenixDeposit, PhoenixDepositArgs, PhoenixWithdraw, PhoenixWithdrawArgs, PlaceMarketOrderArgs,
     RegisterTrader, RegisterTraderArgs, SyncParentToChild, SyncParentToChildArgs,
@@ -240,6 +241,10 @@ pub fn view_margin(
     perp_asset_map: &AccountInfo,
     child: &AccountInfo,
 ) -> Result<phoenix_rise::ix::hawkeye::ViewMarginReturn, ProgramError> {
+    if hawkeye.key().as_ref() != HAWKEYE_PROGRAM_ID.as_ref() {
+        msg!("kevlar: hawkeye program");
+        return Err(fail(KevlarError::Phoenix));
+    }
     let view = phoenix_rise::ix::cpi::hawkeye::ViewMargin {
         hawkeye_program: hawkeye,
         phoenix_program: phoenix,
@@ -287,9 +292,15 @@ pub fn flight_ioc(
     limit_ticks: u64,
     client_order_id: u128,
     bump: u8,
+    expected_builder: &[u8; 32],
+    fee_bps: u16,
 ) -> Result<Fill, ProgramError> {
     if flight_program.key().as_ref() != FLIGHT_PROGRAM_ID.as_ref() {
         return Err(fail(KevlarError::Phoenix));
+    }
+    if builder_authority.key().as_ref() != expected_builder.as_ref() {
+        msg!("kevlar: builder");
+        return Err(fail(KevlarError::InvalidAccount));
     }
     let global = get_flight_global_state_address().map_err(|_| fail(KevlarError::Phoenix))?;
     let builder_state = get_flight_builder_state_address(&sol(builder_authority.key()))
@@ -297,6 +308,12 @@ pub fn flight_ioc(
     if flight_global.key().as_ref() != global.as_ref()
         || flight_builder.key().as_ref() != builder_state.as_ref()
     {
+        return Err(fail(KevlarError::InvalidAccount));
+    }
+    // Flight's fee override is a later collateral transfer that clears the
+    // matching-engine return data. Cap the registered fee instead.
+    if builder_fee_bps(flight_builder)? > u64::from(fee_bps) {
+        msg!("kevlar: builder fee");
         return Err(fail(KevlarError::InvalidAccount));
     }
 
@@ -382,10 +399,30 @@ fn invoke_flight(
     })
 }
 
+/// Flight builder state: 8-byte discriminant, then fee_bps at byte 80.
+fn builder_fee_bps(account: &AccountInfo) -> Result<u64, ProgramError> {
+    let data = account
+        .try_borrow_data()
+        .map_err(|_| fail(KevlarError::InvalidAccount))?;
+    if data.len() < 88 {
+        msg!("kevlar: builder fee");
+        return Err(fail(KevlarError::InvalidAccount));
+    }
+    let mut buf = [0u8; 8];
+    buf.copy_from_slice(&data[80..88]);
+    Ok(u64::from_le_bytes(buf))
+}
+
 fn decode_fill() -> Result<Fill, ProgramError> {
     let Some(ret) = get_return_data() else {
         return Err(fail(KevlarError::MissingReturnData));
     };
+    let phoenix_id = PHOENIX_PROGRAM_ID.to_bytes();
+    let flight_id = FLIGHT_PROGRAM_ID.to_bytes();
+    if ret.program_id() != &phoenix_id && ret.program_id() != &flight_id {
+        msg!("kevlar: fill return program");
+        return Err(fail(KevlarError::MissingReturnData));
+    }
     let response = decode_matching_engine_cpi_response(ret.as_slice())
         .map_err(|_| fail(KevlarError::MissingReturnData))?;
     let base = response
@@ -421,7 +458,10 @@ pub fn close_side(side: u8) -> Result<Side, ProgramError> {
 }
 
 pub fn limit_ticks(mark_ticks: u64, slippage_bps: u16, bid: bool) -> Result<u64, ProgramError> {
-    let slip = slippage_bps.max(1) as u128;
+    if slippage_bps == 0 || slippage_bps > 10_000 {
+        return Err(fail(KevlarError::Slippage));
+    }
+    let slip = slippage_bps as u128;
     let mark = mark_ticks as u128;
     let ticks = if bid {
         mark * (10_000 + slip) / 10_000

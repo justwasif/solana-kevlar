@@ -17,7 +17,9 @@ const OFF_TICK: usize = 952;
 const OFF_ASSET_LO: usize = 960;
 const OFF_DECIMALS: usize = 962;
 const OFF_ASSET_HI: usize = 964;
+const OFF_TIER0: usize = 1032;
 const OFF_MAX_LEV: usize = 1040;
+const TIER_SIZE: usize = 24;
 const OFF_CUM: usize = 1328;
 const OFF_TOMB: usize = 1466;
 const OFF_VARIANT: usize = 1583;
@@ -99,6 +101,40 @@ pub fn read_mark(data: &[u8], asset_id: u32) -> Result<(u64, u64, i64), ProgramE
                 u64_at(entry, OFF_MARK_SLOT),
                 i64::from_le_bytes(entry[OFF_CUM..OFF_CUM + 8].try_into().unwrap()),
             ));
+        }
+    }
+    Err(fail(KevlarError::UnknownMarket))
+}
+
+/// Four leverage tiers for `asset_id`. Tier 0 is the smallest size and the
+/// highest leverage. `upper_bound` is base lots.
+pub fn leverage_tiers(data: &[u8], asset_id: u32) -> Result<[(u64, u64); 4], ProgramError> {
+    let entry = entry_by_id(data, asset_id)?;
+    let mut out = [(0u64, 1u64); 4];
+    for i in 0..4 {
+        let at = OFF_TIER0 + i * TIER_SIZE;
+        out[i] = (u64_at(entry, at), u64_at(entry, at + 8).max(1));
+    }
+    Ok(out)
+}
+
+fn entry_by_id(data: &[u8], asset_id: u32) -> Result<&[u8], ProgramError> {
+    if data.len() < HEADER + ENTRY {
+        return Err(fail(KevlarError::UnknownMarket));
+    }
+    let slots_used = u32::from_le_bytes(data[32..36].try_into().unwrap()) as usize;
+    for i in 0..slots_used.min(1024) {
+        let at = HEADER + i * ENTRY;
+        if at + ENTRY > data.len() {
+            break;
+        }
+        let entry = &data[at..at + ENTRY];
+        if entry[OFF_VARIANT] != 0 || entry[OFF_TOMB] != 0 {
+            continue;
+        }
+        let id = u16_at(entry, OFF_ASSET_LO) as u32 | ((u16_at(entry, OFF_ASSET_HI) as u32) << 16);
+        if id == asset_id {
+            return Ok(entry);
         }
     }
     Err(fail(KevlarError::UnknownMarket))

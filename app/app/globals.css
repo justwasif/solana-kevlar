@@ -62,13 +62,15 @@ code, .num, .mono { font-family: "IBM Plex Mono", "ui-monospace", "SFMono-Regula
   margin-bottom: 16px;
   font-size: 14px;
 }
-.grid { display: grid; grid-template-columns: 1.3fr 0.9fr; gap: 16px; }
-.stack { display: flex; flex-direction: column; gap: 12px; }
+.grid { display: grid; grid-template-columns: minmax(0, 1.3fr) minmax(0, 0.9fr); gap: 16px; align-items: start; }
+.stack { display: flex; flex-direction: column; gap: 12px; min-width: 0; }
 .card {
   background: rgba(27, 25, 20, 0.92);
   border: 1px solid var(--line);
   border-radius: 16px;
-  padding: 14px;
+  padding: 16px;
+  min-width: 0;
+  max-width: 100%;
 }
 .card h2, .card h3 { margin: 0 0 8px; font-size: 16px; letter-spacing: 0.04em; text-transform: uppercase; }
 .muted { color: var(--muted); }
@@ -76,28 +78,47 @@ code, .num, .mono { font-family: "IBM Plex Mono", "ui-monospace", "SFMono-Regula
 .bad { color: var(--bad); }
 .row { display: flex; justify-content: space-between; gap: 12px; padding: 6px 0; border-bottom: 1px solid rgba(58, 52, 40, 0.7); }
 .row:last-child { border-bottom: 0; }
-.markets { display: flex; flex-direction: column; max-height: 520px; overflow: auto; }
+.markets { display: flex; flex-direction: column; max-height: 520px; overflow: auto; position: relative; min-width: 0; }
 .market {
   display: grid;
-  grid-template-columns: 88px 1fr 1fr 1fr;
-  gap: 8px;
+  grid-template-columns: minmax(0, 1fr) auto auto;
+  gap: 2px 10px;
+  align-items: baseline;
   text-align: left;
   padding: 8px;
   border: 0;
   border-bottom: 1px solid var(--line);
   background: transparent;
   border-radius: 0;
+  min-width: 0;
+  width: 100%;
 }
+.market-meta { grid-column: 1 / -1; font-size: 12px; }
 .market[aria-pressed="true"] { background: #2a2418; }
 .ticket label { display: flex; flex-direction: column; gap: 4px; font-size: 13px; color: var(--muted); }
-.ticket input, .ticket select {
+.ticket input, .ticket select, .actions input, .actions select {
   background: #0e0d0b;
+  color: var(--ink);
   border: 1px solid var(--line);
   border-radius: 8px;
-  padding: 8px;
+  padding: 8px 10px;
+  width: 100%;
+  min-width: 0;
+  max-width: 100%;
 }
-.ticket { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
-.actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 12px; }
+.ticket { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 10px; }
+.actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 12px; align-items: flex-end; min-width: 0; }
+.actions label { display: flex; flex-direction: column; gap: 4px; font-size: 13px; color: var(--muted); flex: 1 1 140px; min-width: 0; }
+.sig-line { display: flex; align-items: center; gap: 8px; min-width: 0; max-width: 100%; margin: 0; }
+.sig-line .btn-ghost { flex: 0 0 auto; padding: 6px 10px; font-size: 13px; }
+.sig { display: block; min-width: 0; flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.pnl { display: flex; flex-direction: column; gap: 6px; margin: 4px 0 8px; }
+.pnl-track { position: relative; height: 10px; border-radius: 999px; background: linear-gradient(90deg, var(--bad), #3a3428 55%, var(--good)); }
+.pnl-mark { position: absolute; top: -4px; width: 2px; height: 18px; }
+.pnl-mark.stop { background: var(--bad); }
+.pnl-mark.floor { background: var(--warn); }
+.pnl-now { position: absolute; top: -5px; width: 8px; height: 20px; margin-left: -4px; border-radius: 2px; background: var(--brass); }
+.pnl-legend { display: flex; justify-content: space-between; gap: 8px; font-size: 12px; color: var(--muted); }
 .error {
   white-space: pre-wrap;
   color: var(--bad);
@@ -125,7 +146,8 @@ th, td { text-align: left; padding: 6px 4px; border-bottom: 1px solid var(--line
   .grid { grid-template-columns: 1fr; }
   .top, .wallet { align-items: stretch; }
   .wallet { align-items: flex-start; }
-  .market { grid-template-columns: 72px 1fr; }
-  .ticket { grid-template-columns: 1fr; }
+  .market { grid-template-columns: minmax(0, 1fr) auto; }
+  .market .good, .market .bad, .market .num { justify-self: end; }
+  .ticket { grid-template-columns: minmax(0, 1fr); }
   .btn, .seg button, .nav a { min-height: 42px; }
 }

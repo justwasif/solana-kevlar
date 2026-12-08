@@ -33,23 +33,27 @@ The end-to-end script deposits, opens, closes, stages, tails a 40% crash, warps 
 
 ## Devnet
 
-Not deployed.
+**Deployed** on Dec 8, 2026.
 
-Measured on this tree: `target/deploy/kevlar.so` is **311,432 bytes**. Rent-exempt for an upgradeable program-data account of that length is about **2.17 SOL** (`2 × 3480 × (311432 + 45 + 128)` lamports). `solana program deploy` also holds a buffer of the same size until the write finishes, so the wallet needs about **4.4 SOL** free. `solana balance -k keys/deployer.json` against the devnet RPC in `.env.local` returned **0.099095453 SOL**. That cannot deploy.
+| | |
+|---|---|
+| Program ID | `y2LEybHdPntuohqKMfwcGG41kqP1Kthx9yRdZ1KqBcu` ([explorer](https://explorer.solana.com/address/y2LEybHdPntuohqKMfwcGG41kqP1Kthx9yRdZ1KqBcu?cluster=devnet)) |
+| ProgramData | `APzHo5msactaqAZ5ZdbK1zvEcvZni5D9Hg3BzEQuBLwH` |
+| Upgrade authority | `Cfo7jvE8do9UEL1fKDR74pUicugHuWxfTYBYMtytg6we` (the deployer) |
+| Deploy tx | [`3KsHsqFd…Fe4Zm`](https://explorer.solana.com/tx/3KsHsqFdiPkmwK18bBxJ7N1U91YCCu8x1dqLgcACPbPmmtZwLkKwPbmJ6rL3W6YeuveYDFewZ7Sikie1zZRFe4Zm?cluster=devnet), finalized in slot 530866320 |
+| Binary | SBPF v3, 290,752 bytes. `solana program dump` of the deployed program matches `target/deploy/kevlar.so` byte for byte |
 
-There is no Phoenix deployment on devnet, so a funded deploy would still be the Kevlar program alone.
+Devnet rejects new SBPF v0 programs (`Detected sbpf_version required by the executable which are not enabled`), so the program is built with `--arch v3`. The full LiteSVM suite (25 passed, 1 ignored) was rerun on the v3 build before the deploy.
 
-When the deployer is funded, from the repo root:
+There is no Phoenix deployment on devnet, so this is the Kevlar program on its own. `initialize` and `init_market` need a Phoenix `PerpAssetMap` and Phoenix programs, so the devnet program is not initialized; trading is shown on the local mainnet fork.
 
-```
-source scripts/env.sh && set -a && source .env.local && set +a && solana program deploy target/deploy/kevlar.so --program-id keys/kevlar-program.json --keypair keys/deployer.json --url "$RPC_URL_DEVNET"
-```
-
-Build the `.so` first, with one cargo:
+Build and redeploy (one cargo at a time):
 
 ```
 source scripts/env.sh
-CARGO_BUILD_JOBS=2 cargo-build-sbf --jobs 2 --skip-tools-install --patch-binaries-for-nix false --manifest-path programs/kevlar/Cargo.toml
+CARGO_BUILD_JOBS=2 cargo-build-sbf --arch v3 --jobs 2 --skip-tools-install --patch-binaries-for-nix false --manifest-path programs/kevlar/Cargo.toml
+set -a && source .env.local && set +a
+solana program deploy target/deploy/kevlar.so --program-id keys/kevlar-program.json --keypair keys/deployer.json --url "$RPC_URL_DEVNET"
 ```
 
 On NixOS, do not let `cargo-build-sbf` nix-build its toolchain. Platform-tools are already installed. Do not pass `--force-tools-install`.

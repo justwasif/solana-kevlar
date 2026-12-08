@@ -1,0 +1,131 @@
+:root {
+  --bg: #12110e;
+  --bg-2: #1b1914;
+  --line: #3a3428;
+  --ink: #f3efe4;
+  --muted: #b3aa98;
+  --brass: #d7a441;
+  --brass-2: #8c6a24;
+  --good: #8fbf7a;
+  --bad: #e07a62;
+  --warn: #e2c16b;
+  color-scheme: dark;
+}
+
+* { box-sizing: border-box; }
+html, body { margin: 0; padding: 0; }
+body {
+  min-height: 100vh;
+  background: var(--bg);
+  color: var(--ink);
+  font-family: "Avenir Next", "Segoe UI", "Helvetica Neue", sans-serif;
+  font-size: 16px;
+  line-height: 1.45;
+}
+a { color: inherit; text-decoration: none; }
+button, input, select { font: inherit; color: inherit; }
+button { cursor: pointer; }
+code, .num, .mono { font-family: "IBM Plex Mono", "ui-monospace", "SFMono-Regular", Menlo, Consolas, monospace; }
+
+.shell { max-width: 1180px; margin: 0 auto; padding: 20px 18px 64px; }
+.top {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 12px 20px;
+  align-items: center;
+  justify-content: space-between;
+  border-bottom: 1px solid var(--line);
+  padding-bottom: 14px;
+  margin-bottom: 18px;
+}
+.brand { display: flex; flex-direction: column; gap: 4px; flex: 1 1 220px; max-width: 280px; }
+.brand strong { font-size: 22px; letter-spacing: 0.08em; text-transform: uppercase; }
+.brand span { color: var(--muted); font-size: 14px; }
+.nav { display: flex; flex-wrap: wrap; gap: 8px; flex: 2 1 460px; }
+.nav a, .seg button, .btn, .btn-ghost {
+  border: 1px solid var(--line);
+  background: var(--bg-2);
+  border-radius: 999px;
+  padding: 8px 12px;
+}
+.nav a[aria-current="page"] { border-color: var(--brass); color: var(--brass); }
+.seg { display: flex; gap: 6px; flex-wrap: wrap; }
+.seg button[aria-pressed="true"], .btn.primary { background: var(--brass); color: #1a1408; border-color: var(--brass); }
+.btn:disabled, .seg button:disabled { opacity: 0.45; cursor: not-allowed; }
+.btn-ghost { background: transparent; }
+.banner {
+  border: 1px solid var(--brass-2);
+  background: #2a2214;
+  color: var(--warn);
+  padding: 10px 12px;
+  border-radius: 10px;
+  margin-bottom: 16px;
+  font-size: 14px;
+}
+.grid { display: grid; grid-template-columns: 1.3fr 0.9fr; gap: 16px; }
+.stack { display: flex; flex-direction: column; gap: 12px; }
+.card {
+  background: rgba(27, 25, 20, 0.92);
+  border: 1px solid var(--line);
+  border-radius: 16px;
+  padding: 14px;
+}
+.card h2, .card h3 { margin: 0 0 8px; font-size: 16px; letter-spacing: 0.04em; text-transform: uppercase; }
+.muted { color: var(--muted); }
+.good { color: var(--good); }
+.bad { color: var(--bad); }
+.row { display: flex; justify-content: space-between; gap: 12px; padding: 6px 0; border-bottom: 1px solid rgba(58, 52, 40, 0.7); }
+.row:last-child { border-bottom: 0; }
+.markets { display: flex; flex-direction: column; max-height: 520px; overflow: auto; }
+.market {
+  display: grid;
+  grid-template-columns: 88px 1fr 1fr 1fr;
+  gap: 8px;
+  text-align: left;
+  padding: 8px;
+  border: 0;
+  border-bottom: 1px solid var(--line);
+  background: transparent;
+  border-radius: 0;
+}
+.market[aria-pressed="true"] { background: #2a2418; }
+.ticket label { display: flex; flex-direction: column; gap: 4px; font-size: 13px; color: var(--muted); }
+.ticket input, .ticket select {
+  background: #0e0d0b;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  padding: 8px;
+}
+.ticket { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+.actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 12px; }
+.error {
+  white-space: pre-wrap;
+  color: var(--bad);
+  background: #2a1612;
+  border-radius: 8px;
+  padding: 8px;
+  font-size: 13px;
+}
+.formula {
+  background: #0e0d0b;
+  border-radius: 10px;
+  padding: 12px;
+  overflow: auto;
+  font-size: 13px;
+  line-height: 1.55;
+}
+table { width: 100%; border-collapse: collapse; font-size: 14px; }
+th, td { text-align: left; padding: 6px 4px; border-bottom: 1px solid var(--line); vertical-align: top; }
+.chart { width: 100%; height: 280px; background: #0e0d0b; border-radius: 12px; }
+.steps { display: flex; gap: 8px; flex-wrap: wrap; margin-bottom: 8px; }
+.steps span { font-size: 12px; letter-spacing: 0.06em; text-transform: uppercase; color: var(--muted); }
+.steps span.on { color: var(--brass); }
+.wallet { display: flex; flex-direction: column; gap: 6px; align-items: flex-end; }
+@media (max-width: 860px) {
+  .grid { grid-template-columns: 1fr; }
+  .top, .wallet { align-items: stretch; }
+  .wallet { align-items: flex-start; }
+  .market { grid-template-columns: 72px 1fr; }
+  .ticket { grid-template-columns: 1fr; }
+  .btn, .seg button, .nav a { min-height: 42px; }
+}

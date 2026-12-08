@@ -12,6 +12,10 @@ export interface Candle {
   high: string;
   low: string;
   close: string;
+  markOpen?: string;
+  markHigh?: string;
+  markLow?: string;
+  markClose?: string;
   volume?: string;
 }
 
@@ -48,6 +52,10 @@ export class PhoenixClient {
         high: String(row.high ?? row.h ?? ""),
         low: String(row.low ?? row.l ?? ""),
         close: String(row.close ?? row.c ?? ""),
+        markOpen: row.markOpen !== undefined ? String(row.markOpen) : undefined,
+        markHigh: row.markHigh !== undefined ? String(row.markHigh) : undefined,
+        markLow: row.markLow !== undefined ? String(row.markLow) : undefined,
+        markClose: row.markClose !== undefined ? String(row.markClose) : undefined,
         volume: row.volume !== undefined ? String(row.volume) : undefined,
       };
     });
@@ -70,8 +78,17 @@ export class PhoenixClient {
   }
 
   private async get(path: string): Promise<unknown> {
-    const res = await fetch(this.base + path);
-    if (!res.ok) throw new Error(`phoenix api ${res.status} ${path}`);
-    return res.json();
+    let last = "unknown";
+    for (let i = 0; i < 4; i++) {
+      if (i > 0) await new Promise((r) => setTimeout(r, 400 * 3 ** (i - 1)));
+      try {
+        const res = await fetch(this.base + path, { signal: AbortSignal.timeout(25_000) });
+        if (!res.ok) throw new Error(`phoenix api ${res.status} ${path}`);
+        return await res.json();
+      } catch (error) {
+        last = error instanceof Error ? error.message : String(error);
+      }
+    }
+    throw new Error(`phoenix api failed after 4 tries: ${last}`);
   }
 }

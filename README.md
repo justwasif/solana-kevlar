@@ -121,5 +121,5 @@ Program id `y2LEybHdPntuohqKMfwcGG41kqP1Kthx9yRdZ1KqBcu`.
 | Cluster | Status |
 |---|---|
 | Local fork | `bash scripts/fork-up.sh start`, then the app or `pnpm exec tsx scripts/e2e.ts` |
-| Devnet | Not deployed. The program binary is 311,432 bytes. The deployer balance is about 0.099 SOL, short of the ~4.4 SOL a deploy needs. Command in [docs/DEPLOYMENTS.md](docs/DEPLOYMENTS.md). |
+| Devnet | Deployed: program [`y2LEybHdPntuohqKMfwcGG41kqP1Kthx9yRdZ1KqBcu`](https://explorer.solana.com/address/y2LEybHdPntuohqKMfwcGG41kqP1Kthx9yRdZ1KqBcu?cluster=devnet) (SBPF v3, byte-identical to the local build). Phoenix has no devnet deployment, so it is not initialized there; trading runs on the local mainnet fork. See [docs/DEPLOYMENTS.md](docs/DEPLOYMENTS.md). |
 | Mainnet | Blocked on Phoenix onboarding, ticket #1892. No mainnet transaction has been sent. |

@@ -1,0 +1,18 @@
+# build
+target/
+.anchor/
+test-ledger/
+.surfpool/
+node_modules/
+.next/
+out/
+dist/
+*.tsbuildinfo
+fixtures/cache/
+
+# secrets and local keys
+.env*
+!.env.example
+keys/
+*.keypair.json
+id.json

@@ -13,9 +13,9 @@ pub const PENDING_MAGIC: u64 = 0x4B56_4C5F_5045_4E44;
 pub const VOL_MAGIC: u64 = 0x4B56_4C5F_564F_4C31;
 pub const GAP_MAGIC: u64 = 0x4B56_4C5F_4741_5031;
 
-pub const CONFIG_SIZE: usize = 272;
+pub const CONFIG_SIZE: usize = 340;
 pub const VAULT_SIZE: usize = 176;
-pub const MARKET_SIZE: usize = 160;
+pub const MARKET_SIZE: usize = 176;
 pub const POSITION_SIZE: usize = 168;
 pub const PENDING_SIZE: usize = 232;
 pub const VOL_SLOTS: usize = 168;
@@ -55,6 +55,12 @@ fn put_i64(data: &mut [u8], at: usize, v: i64) {
 fn put_u32(data: &mut [u8], at: usize, v: u32) {
     data[at..at + 4].copy_from_slice(&v.to_le_bytes());
 }
+fn put_u16(data: &mut [u8], at: usize, v: u16) {
+    data[at..at + 2].copy_from_slice(&v.to_le_bytes());
+}
+fn u16_at(data: &[u8], at: usize) -> u16 {
+    u16::from_le_bytes(data[at..at + 2].try_into().unwrap())
+}
 fn put_key(data: &mut [u8], at: usize, key: &[u8; 32]) {
     data[at..at + 32].copy_from_slice(key);
 }
@@ -85,6 +91,10 @@ pub struct Config {
     pub lp_mint: [u8; 32],
     pub trader: [u8; 32],
     pub parent_trader: [u8; 32],
+    pub perp_asset_map: [u8; 32],
+    pub max_slippage_bps: u16,
+    pub max_builder_fee_bps: u16,
+    pub builder_authority: [u8; 32],
 }
 
 impl Config {
@@ -113,6 +123,10 @@ impl Config {
         put_key(&mut d, 176, &self.lp_mint);
         put_key(&mut d, 208, &self.trader);
         put_key(&mut d, 240, &self.parent_trader);
+        put_key(&mut d, 272, &self.perp_asset_map);
+        put_u16(&mut d, 304, self.max_slippage_bps);
+        put_u16(&mut d, 306, self.max_builder_fee_bps);
+        put_key(&mut d, 308, &self.builder_authority);
         d
     }
 
@@ -143,6 +157,10 @@ impl Config {
             lp_mint: key_at(data, 176),
             trader: key_at(data, 208),
             parent_trader: key_at(data, 240),
+            perp_asset_map: key_at(data, 272),
+            max_slippage_bps: u16_at(data, 304),
+            max_builder_fee_bps: u16_at(data, 306),
+            builder_authority: key_at(data, 308),
         })
     }
 }
@@ -231,6 +249,9 @@ pub struct Market {
     pub gross_long: u64,
     pub gross_short: u64,
     pub max_leverage: u64,
+    /// Cap-weighted open interest. A 10% floor stores the raw notional.
+    pub risk_long: u64,
+    pub risk_short: u64,
 }
 
 impl Market {
@@ -263,6 +284,8 @@ impl Market {
         put_u64(&mut d, 136, self.gross_long);
         put_u64(&mut d, 144, self.gross_short);
         put_u64(&mut d, 152, self.max_leverage);
+        put_u64(&mut d, 160, self.risk_long);
+        put_u64(&mut d, 168, self.risk_short);
         d
     }
 
@@ -285,6 +308,8 @@ impl Market {
             gross_long: u64_at(data, 136),
             gross_short: u64_at(data, 144),
             max_leverage: u64_at(data, 152),
+            risk_long: u64_at(data, 160),
+            risk_short: u64_at(data, 168),
         })
     }
 }

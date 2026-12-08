@@ -77,6 +77,27 @@ export function loadManifest(path: string): ForkManifest {
   return JSON.parse(readFileSync(path, "utf8")) as ForkManifest;
 }
 
+/**
+ * Monotonic oracle timestamp shared by fork-up, e2e, and the app.
+ * The LiteSVM dump already accepted updates at 1_900_000_000 + a small
+ * sequence, so the shared counter starts above that. Phoenix rejects a
+ * timestamp that is not strictly newer (`OracleUpdateOutOfOrder`).
+ */
+export function nextOracleTimestamp(dir: string): bigint {
+  const floor = 1_900_010_000n;
+  const file = join(dir, "oracle-ts");
+  let prev = floor - 1n;
+  try {
+    const stored = BigInt(readFileSync(file, "utf8").trim());
+    if (stored > prev) prev = stored;
+  } catch {
+    // First publish on this fixture.
+  }
+  const next = prev + 1n;
+  writeFileSync(file, next.toString());
+  return next;
+}
+
 export function loadKeypair(file: string): Keypair {
   const raw = JSON.parse(readFileSync(file, "utf8")) as number[];
   return Keypair.fromSecretKey(Uint8Array.from(raw));

@@ -1,0 +1,41 @@
+[package]
+name    = "kevlar"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[lib]
+crate-type = ["cdylib", "lib"]
+path       = "src/lib.rs"
+
+[dependencies]
+borsh = { version = "1.7", features = ["derive"] }
+borsh-derive = "1.7"
+bytemuck = { version = "1.21", features = ["derive"] }
+indexmap = "=2.14.2"
+kevlar-math = { path = "../../crates/kevlar-math", default-features = false }
+phoenix-rise = { version = "0.19.0", default-features = false, features = ["cpi"] }
+pinocchio = "0.9.3"
+pinocchio-pubkey = "0.3.0"
+proc-macro-crate = "=3.4.0"
+sha2 = "0.10"
+sha2-const-stable = "0.1"
+solana-pubkey = { version = "4.2", features = ["curve25519"] }
+toml_parser = "=1.0.6"
+zeroize = "=1.8.2"
+
+[dev-dependencies]
+borsh = { version = "1.7", features = ["derive"] }
+kevlar-math = { path = "../../crates/kevlar-math" }
+phoenix-rise = { version = "0.19.0", default-features = false, features = ["core"] }
+phoenix-rise-litesvm-test = "0.19.0"
+solana-clock = { version = "3.1.1", features = ["wincode"] }
+solana-compute-budget-interface = "3.0"
+solana-instruction = { version = "3.4", default-features = false, features = ["std"] }
+solana-pubkey = { version = "4.2", features = ["curve25519"] }
+solana-signer = "3.0"
+
+[lints.rust.unexpected_cfgs]
+check-cfg = ['cfg(target_os, values("solana"))']
+level     = "allow"

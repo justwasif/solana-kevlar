@@ -12,6 +12,13 @@ fn flow() -> World {
     world(10_000_000_000, 1_000_000_000)
 }
 
+/// Writes the local-validator fixture. Ignored in the default suite.
+#[test]
+#[ignore = "writes fixtures/cache/fork from the LiteSVM exchange"]
+fn export_fork_fixture() {
+    support::export::export_fork();
+}
+
 #[test]
 fn mark_layout_matches_typed_perp_asset_map() {
     let w = flow();

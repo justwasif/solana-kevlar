@@ -2227,6 +2227,7 @@ dependencies = [
 name = "kevlar"
 version = "0.1.0"
 dependencies = [
+ "base64 0.22.1",
  "borsh",
  "borsh-derive",
  "bytemuck",
@@ -2237,11 +2238,14 @@ dependencies = [
  "pinocchio",
  "pinocchio-pubkey",
  "proc-macro-crate",
+ "serde_json",
  "sha2 0.10.9",
  "sha2-const-stable",
+ "solana-account 4.3.2",
  "solana-clock",
  "solana-compute-budget-interface",
  "solana-instruction",
+ "solana-keypair",
  "solana-pubkey 4.2.1",
  "solana-signer",
  "toml_parser",

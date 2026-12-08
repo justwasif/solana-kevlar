@@ -61,6 +61,18 @@ export class PhoenixClient {
     });
   }
 
+  async marketView(symbol: string): Promise<{ markUsd: number; fundingApr: number | null }> {
+    const body = (await this.get(`/v1/view/market/${encodeURIComponent(symbol)}`)) as {
+      market?: { markPrice?: { price?: number | string }; annualizedFundingRatePercentage?: number | string };
+    };
+    const markUsd = Number(body.market?.markPrice?.price ?? 0);
+    const aprPct = Number(body.market?.annualizedFundingRatePercentage);
+    return {
+      markUsd,
+      fundingApr: Number.isFinite(aprPct) ? aprPct / 100 : null,
+    };
+  }
+
   async fundingRates(symbol: string, limit = 1): Promise<{ marketId?: number; symbol: string; rates: FundingRate[] }> {
     const body = (await this.get(`/v1/funding/${encodeURIComponent(symbol)}/rates?limit=${limit}`)) as {
       marketId?: number;

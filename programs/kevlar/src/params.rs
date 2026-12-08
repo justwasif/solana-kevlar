@@ -15,6 +15,8 @@ pub struct InitializeArgs {
     pub max_position_notional: u64,
     pub staleness_secs: u32,
     pub crank_bounty: u64,
+    pub max_slippage_bps: u16,
+    pub max_builder_fee_bps: u16,
 }
 
 #[derive(BorshDeserialize, BorshSerialize, Clone, Copy)]

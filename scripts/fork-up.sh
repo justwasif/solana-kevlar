@@ -102,6 +102,7 @@ manifest_field() {
     if (which === "unix") process.stdout.write(String(m.unixTimestamp));
     else if (which === "slot") process.stdout.write(String(m.slot));
     else if (which === "map") process.stdout.write(m.mainnetPerpAssetMap);
+    else if (which === "payer") process.stdout.write(m.wiring.payer);
     else if (which === "programs") {
       for (const prog of Object.values(m.programs)) process.stdout.write(prog.id + "\t" + prog.file + "\n");
     }
@@ -148,14 +149,23 @@ launch() {
       echo "fork-up: missing program file $so" >&2
       exit 1
     fi
-    args+=(--bpf-program "$id" "$so")
+    if [[ "$file" == "kevlar.so" ]]; then
+      # initialize checks the upgrade authority on ProgramData. The BPF loader
+      # path has no ProgramData account, so Kevlar has to be upgradeable and
+      # the authority has to be the fixture payer.
+      args+=(--upgradeable-program "$id" "$so" "$(manifest_field payer)")
+    else
+      args+=(--bpf-program "$id" "$so")
+    fi
   done < <(manifest_field programs)
   if [[ "$do_clone" == "1" && -n "${RPC_URL_MAINNET:-}" ]]; then
     args+=(--url "$RPC_URL_MAINNET" --clone "$(manifest_field map)")
   fi
-  KEVLAR_CLOCK_OFFSET="$offset" LD_PRELOAD="$PWD/scripts/clockshim.so" \
+  # nohup so the validator survives the shell that started it.
+  nohup env KEVLAR_CLOCK_OFFSET="$offset" LD_PRELOAD="$PWD/scripts/clockshim.so" \
     solana-test-validator "${args[@]}" >fixtures/cache/fork/validator.log 2>&1 &
   echo $! >fixtures/cache/fork/validator.pid
+  disown "$!" 2>/dev/null || true
 }
 
 wait_rpc() {
@@ -216,3 +226,5 @@ if [[ "$DELTA" -gt 2 || "$DELTA" -lt -2 ]]; then
   GOT="$(observe_unix)"
 fi
 echo "fork ready mode=$MODE slot=$SLOT unix_target=$UNIX unix_observed=$GOT"
+echo "fork-up: publishing current mainnet marks onto the fork"
+pnpm exec tsx scripts/live-marks.ts

@@ -20,6 +20,8 @@ const B5 = 1_330_274_429_000n;
 export const ALPHA_TAIL = SCALE / 10n;
 export const BETA_UTIL = SCALE / 4n;
 export const STOP_BPS = 3_500;
+export const GAP_BUFFER_BPS = 500;
+export const MAX_SLIPPAGE_BPS = 200;
 export const FUNDING_APR_BPS = 1_500;
 export const TAIL_LIABILITY_BPS = 3_000;
 export const LOG_RETURN_CLAMP = 150_000_000_000n;
@@ -183,8 +185,24 @@ export function floorMicro(notionalMicro: bigint, floorBps: number): bigint {
   return (notionalMicro * BigInt(floorBps)) / 10_000n;
 }
 
-export function tailLiabilityMicro(notionalMicro: bigint): bigint {
-  return (notionalMicro * BigInt(TAIL_LIABILITY_BPS)) / 10_000n;
+export function liabilityBps(floorBps: number, stopBps: number): number {
+  if (stopBps <= floorBps) throw new Error("domain");
+  return stopBps - floorBps + GAP_BUFFER_BPS;
+}
+
+export function tailLiabilityMicro(notionalMicro: bigint, floorBps: number, stopBps = STOP_BPS): bigint {
+  return (notionalMicro * BigInt(liabilityBps(floorBps, stopBps))) / 10_000n;
+}
+
+export function riskNotional(notionalMicro: bigint, floorBps: number, stopBps = STOP_BPS): bigint {
+  return (notionalMicro * BigInt(liabilityBps(floorBps, stopBps))) / BigInt(TAIL_LIABILITY_BPS);
+}
+
+export function priceWithinBps(price: bigint, mark: bigint, bps: number): boolean {
+  if (price <= 0n || mark <= 0n || bps > 10_000) return false;
+  const lo = (mark * BigInt(10_000 - bps)) / 10_000n;
+  const hi = (mark * BigInt(10_000 + bps)) / 10_000n;
+  return price >= lo && price <= hi;
 }
 
 export function pMinMicro(notionalMicro: bigint, tenor: Tenor): bigint {
@@ -390,14 +408,24 @@ export interface Payout {
 }
 
 export function settlePayout(floor: bigint, reserve: bigint, pnl: bigint, funding: bigint, bountyCap: bigint): Payout {
-  const net = pnl - funding;
-  const userFromFloor = floor + net > 0n ? floor + net : 0n;
-  const vaultPnl = floor + net < 0n ? floor + net : 0n;
-  const bounty = bountyCap < reserve ? bountyCap : reserve;
-  const reserveLeft = reserve - bounty;
-  const fundingCost = funding > 0n ? funding : 0n;
-  const unused = reserveLeft > fundingCost ? reserveLeft - fundingCost : 0n;
-  return { userMicro: userFromFloor + unused, vaultPnlMicro: vaultPnl, bountyMicro: bounty, unusedReserveMicro: unused };
+  let bounty = bountyCap < reserve ? bountyCap : reserve;
+  if (bounty < 0n) bounty = 0n;
+  const afterBounty = reserve - bounty;
+  const fundingPos = funding > 0n ? funding : 0n;
+  const fromReserve = fundingPos < afterBounty ? fundingPos : afterBounty;
+  const fromFloor = fundingPos - fromReserve;
+  const received = funding < 0n ? -funding : 0n;
+  const userI = floor + pnl - fromFloor + received;
+  if (userI > 0xffff_ffff_ffff_ffffn) throw new Error("overflow");
+  const userFromFloor = userI > 0n ? userI : 0n;
+  const unused = afterBounty - fromReserve;
+  if (unused < 0n) throw new Error("overflow");
+  return {
+    userMicro: userFromFloor + unused,
+    vaultPnlMicro: userI < 0n ? userI : 0n,
+    bountyMicro: bounty,
+    unusedReserveMicro: unused,
+  };
 }
 
 export type CapReject = "maxPosition" | "singleMarket" | "bucket" | "global" | "emptyVault";
@@ -463,11 +491,42 @@ export function spansClosedSession(startUnix: bigint, endUnix: bigint, bucket: B
   return !equitySessionOpen(endUnix - 1n);
 }
 
+const U64_MAX = (1n << 64n) - 1n;
+
 export function marginTopUp(effectiveCollateral: bigint, initialMargin: bigint, maxLeverage: bigint): bigint {
   if (maxLeverage <= 2n || initialMargin === 0n) return 0n;
   const required = (initialMargin * maxLeverage) / 2n;
   if (effectiveCollateral >= required) return 0n;
-  return required - effectiveCollateral;
+  const gap = required - effectiveCollateral;
+  return gap > U64_MAX ? U64_MAX : gap;
+}
+
+export interface LevTier {
+  upperBound: bigint;
+  maxLeverage: bigint;
+}
+
+export function leverageForSize(tiers: readonly LevTier[], size: bigint): bigint {
+  for (let i = 0; i < tiers.length; i++) {
+    const tier = tiers[i];
+    if (!tier || tier.upperBound === 0n) continue;
+    if (size <= tier.upperBound) {
+      const here = tier.maxLeverage < 1n ? 1n : tier.maxLeverage;
+      if (i === 0) return here;
+      const prev = tiers[i - 1];
+      if (!prev || prev.upperBound === 0n) return here;
+      const prevLev = prev.maxLeverage < 1n ? 1n : prev.maxLeverage;
+      return interpolateLeverage(prev.upperBound, prevLev, tier.upperBound, here, size);
+    }
+  }
+  return 1n;
+}
+
+function interpolateLeverage(x1: bigint, y1: bigint, x2: bigint, y2: bigint, x: bigint): bigint {
+  if (x1 >= x2 || y1 === y2 || x <= x1) return y1 < 1n ? 1n : y1;
+  if (x >= x2) return y2 < 1n ? 1n : y2;
+  const y = y1 + ((y2 - y1) * (x - x1)) / (x2 - x1);
+  return y < 1n ? 1n : y;
 }
 
 export function cents(micro: bigint): bigint {

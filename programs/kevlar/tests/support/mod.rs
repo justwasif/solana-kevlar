@@ -286,11 +286,18 @@ pub fn boot() -> World {
 }
 
 pub fn world(max_position: u64, vault_deposit: u64) -> World {
+    world_with(max_position, vault_deposit, 1_000)
+}
+
+pub fn world_with(max_position: u64, vault_deposit: u64, crank_bounty: u64) -> World {
     let mut w = boot();
     let user = w.user;
     let user_usdc = w.user_usdc;
     let lp_mint = w.lp_mint;
-    w.send(w.ix_initialize(max_position), "payer", "initialize");
+    w.grant_upgrade_authority();
+    let mut args = w.init_args(max_position);
+    args.crank_bounty = crank_bounty;
+    w.send(w.ix_initialize_args(args), "payer", "initialize");
     w.send(
         vec![
             create_associated_token_account_idempotent_ix(w.ctx.signer_pubkey("payer"), user, lp_mint)
@@ -460,8 +467,55 @@ impl World {
         ]
     }
 
-    pub fn ix_initialize(&self, max_position: u64) -> Vec<Instruction> {
-        let args = InitializeArgs {
+    pub fn builder_fee(&self) -> u64 {
+        let account = self
+            .ctx
+            .svm
+            .get_account(&self.flight_builder)
+            .expect("flight builder");
+        u64::from_le_bytes(account.data[80..88].try_into().unwrap())
+    }
+
+    pub fn set_builder_fee(&mut self, fee_bps: u64) {
+        let mut account = self
+            .ctx
+            .svm
+            .get_account(&self.flight_builder)
+            .expect("flight builder");
+        account.data[80..88].copy_from_slice(&fee_bps.to_le_bytes());
+        self.ctx.svm.set_account(self.flight_builder, account).unwrap();
+    }
+
+    pub fn grant_upgrade_authority(&mut self) {
+        let loader = Pubkey::new_from_array([
+            2, 168, 246, 145, 78, 136, 161, 176, 226, 16, 21, 62, 247, 99, 174, 43, 0, 194, 185,
+            61, 22, 193, 36, 210, 192, 83, 122, 16, 4, 128, 0, 0,
+        ]);
+        let (pda, _) = Pubkey::find_program_address(&[self.program.as_ref()], &loader);
+        let mut account = self
+            .ctx
+            .svm
+            .get_account(&pda)
+            .expect("upgradeable program data");
+        if account.data.len() < 45 {
+            account.data.resize(45, 0);
+        }
+        account.data[12] = 1;
+        let payer = self.ctx.signer_pubkey("payer");
+        account.data[13..45].copy_from_slice(payer.as_ref());
+        self.ctx.svm.set_account(pda, account).unwrap();
+    }
+
+    fn program_data(&self) -> Pubkey {
+        let loader = Pubkey::new_from_array([
+            2, 168, 246, 145, 78, 136, 161, 176, 226, 16, 21, 62, 247, 99, 174, 43, 0, 194, 185,
+            61, 22, 193, 36, 210, 192, 83, 122, 16, 4, 128, 0, 0,
+        ]);
+        Pubkey::find_program_address(&[self.program.as_ref()], &loader).0
+    }
+
+    pub fn init_args(&self, max_position: u64) -> InitializeArgs {
+        InitializeArgs {
             launch_sigma_crypto: 800_000_000_000,
             launch_sigma_equity: 500_000_000_000,
             launch_sigma_fx: 400_000_000_000,
@@ -475,7 +529,16 @@ impl World {
             max_position_notional: max_position,
             staleness_secs: 60,
             crank_bounty: 1_000,
-        };
+            max_slippage_bps: 100,
+            max_builder_fee_bps: 100,
+        }
+    }
+
+    pub fn ix_initialize(&self, max_position: u64) -> Vec<Instruction> {
+        self.ix_initialize_args(self.init_args(max_position))
+    }
+
+    pub fn ix_initialize_args(&self, args: InitializeArgs) -> Vec<Instruction> {
         let ix = Instruction {
             program_id: self.program,
             accounts: vec![
@@ -488,6 +551,10 @@ impl World {
                 ro(self.system),
                 ro(self.token_program),
                 rw(self.trader),
+                ro(self.program),
+                ro(self.program_data()),
+                ro(self.map),
+                ro(self.builder_authority),
             ],
             data: tagged(0, &args),
         };
@@ -561,6 +628,7 @@ impl World {
             program_id: self.program,
             accounts: vec![
                 rws(self.ctx.signer_pubkey("payer")),
+                ro(self.config),
                 ro(m.market),
                 rw(m.vol),
                 ro(self.map),
@@ -576,6 +644,7 @@ impl World {
             program_id: self.program,
             accounts: vec![
                 rws(self.ctx.signer_pubkey("payer")),
+                ro(self.config),
                 ro(m.market),
                 rw(m.gap),
                 ro(self.map),
@@ -594,7 +663,7 @@ impl World {
             floor_bps: 1_000,
             tenor: 0,
             side,
-            slippage_bps: 400,
+            slippage_bps: 100,
             nonce,
             client_order_id_hi: 0,
             client_order_id_lo: nonce,
@@ -692,12 +761,12 @@ impl World {
         let mut accounts = vec![
             rws(payer),
             ro(self.config),
-            ro(m.market),
+            rw(m.market),
             rw(self.vault),
             rw(self.vault_token),
             rw(pending),
             rw(position),
-            ro(self.system),
+            rw(self.user_usdc),
             ro(self.token_program),
             ro(self.usdc),
             ro(self.phoenix),
@@ -715,6 +784,7 @@ impl World {
             rw(self.builder_trader),
             ro(self.flight_global),
             ro(self.flight_builder),
+            ro(self.system),
         ];
         self.push_tails(&mut accounts);
         Self::budget(Instruction {
@@ -756,7 +826,7 @@ impl World {
         let m = self.mkt(symbol);
         let (gti_n, atb_n) = self.counts();
         let args = CloseArgs {
-            slippage_bps: 500,
+            slippage_bps: 100,
             client_order_id_hi: 1,
             client_order_id_lo: nonce,
             gti_count: gti_n,
@@ -818,15 +888,20 @@ impl World {
         position_pda(&self.program, &self.user, &self.mkt(symbol).market, nonce)
     }
 
-    pub fn lots_at_most(&self, symbol: &str, limit: u64) -> u64 {
+    fn worst_qpl(&self, symbol: &str) -> u64 {
         let qpl = self.qpl(symbol).max(1);
+        qpl * 10_100 / 10_000
+    }
+
+    pub fn lots_at_most(&self, symbol: &str, limit: u64) -> u64 {
+        let qpl = self.worst_qpl(symbol);
         let lots = limit / qpl;
         assert!(lots > 0, "{symbol} qpl {qpl} does not fit under {limit}");
         lots
     }
 
     pub fn lots_exceeding(&self, symbol: &str, limit: u64) -> u64 {
-        let qpl = self.qpl(symbol).max(1);
+        let qpl = self.worst_qpl(symbol);
         limit / qpl + 1
     }
 

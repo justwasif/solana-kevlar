@@ -49,6 +49,10 @@ export interface ConfigAccount {
   lpMint: PublicKey;
   trader: PublicKey;
   parentTrader: PublicKey;
+  perpAssetMap: PublicKey;
+  maxSlippageBps: number;
+  maxBuilderFeeBps: number;
+  builderAuthority: PublicKey;
 }
 
 export function decodeConfig(data: Uint8Array): ConfigAccount {
@@ -80,6 +84,10 @@ export function decodeConfig(data: Uint8Array): ConfigAccount {
     lpMint: pubkeyOf(r.bytes(32)),
     trader: pubkeyOf(r.bytes(32)),
     parentTrader: pubkeyOf(r.bytes(32)),
+    perpAssetMap: pubkeyOf(r.bytes(32)),
+    maxSlippageBps: r.u16(),
+    maxBuilderFeeBps: r.u16(),
+    builderAuthority: pubkeyOf(r.bytes(32)),
   };
 }
 
@@ -138,6 +146,8 @@ export interface MarketAccount {
   grossLong: bigint;
   grossShort: bigint;
   maxLeverage: bigint;
+  riskLong: bigint;
+  riskShort: bigint;
 }
 
 export function decodeMarket(data: Uint8Array): MarketAccount {
@@ -160,6 +170,8 @@ export function decodeMarket(data: Uint8Array): MarketAccount {
     grossLong: r.u64(),
     grossShort: r.u64(),
     maxLeverage: r.u64(),
+    riskLong: r.u64(),
+    riskShort: r.u64(),
   };
 }
 

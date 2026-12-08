@@ -1,7 +1,7 @@
 import { PhoenixClient, type Candle } from "@kevlar/sdk/phoenix";
 import { fetchPerpAssetMap, ticksToUsd, type ListedMarket } from "@kevlar/sdk/perp";
 import { bucketOfSymbol } from "@kevlar/sdk/pricing";
-import { barsFrom, change24h, fundingApr, sigmaFromBars } from "../candles.ts";
+import { barsFrom, change24h, fundingApr, sigmaFromBars, statQuote } from "../candles.ts";
 import { mainnetConnection } from "./env.ts";
 
 export interface MarketRow {
@@ -9,7 +9,10 @@ export interface MarketRow {
   assetId: number;
   markUsd: number;
   bucket: string | null;
+  assetClass: string | null;
   index: number;
+  change24h: number | null;
+  fundingApr: number | null;
 }
 
 export interface SymbolStats {
@@ -53,7 +56,94 @@ export function rowsFrom(markets: ListedMarket[]): MarketRow[] {
       bucket: bucketOfSymbol(market.symbol),
       index: market.index,
     }))
-    .sort((a, b) => a.symbol.localeCompare(b.symbol));
+    .sort((a, b) => a.symbol.localeCompare(b.symbol))
+    .map((row) => ({ ...row, assetClass: null, change24h: null, fundingApr: null }));
+}
+
+const BOARD_TTL = 60_000;
+const API = "https://perp-api.phoenix.trade";
+const WS = "wss://perp-api.phoenix.trade/ws";
+let boardCache: { at: number; rows: MarketRow[] } | null = null;
+
+interface BoardHit {
+  change24h: number | null;
+  fundingApr: number | null;
+}
+
+/** One websocket snapshot covers every market. Per-symbol HTTP views get rate-limited. */
+function marketStats(): Promise<Map<string, BoardHit>> {
+  return new Promise((resolve, reject) => {
+    const ws = new WebSocket(WS);
+    let settled = false;
+    const timer = setTimeout(() => {
+      finish(new Error("phoenix market stats timed out"));
+    }, 8_000);
+    const finish = (err?: Error, hits?: Map<string, BoardHit>) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      ws.close();
+      if (err) reject(err);
+      else resolve(hits ?? new Map());
+    };
+    ws.addEventListener("error", () => finish(new Error("phoenix market stats socket failed")));
+    ws.addEventListener("open", () => {
+      ws.send(JSON.stringify({ type: "subscribe", subscription: { channel: "marketStatsV2" } }));
+    });
+    ws.addEventListener("message", (event) => {
+      let msg: { channel?: string; stats?: { symbol?: string; markPrice?: number; prevDayMarkPrice?: number; annualizedFundingRate?: number }[] };
+      try {
+        msg = JSON.parse(String(event.data)) as typeof msg;
+      } catch {
+        return;
+      }
+      if (msg.channel !== "marketStatsV2" || !Array.isArray(msg.stats)) return;
+      const hits = new Map<string, BoardHit>();
+      for (const row of msg.stats) {
+        if (!row.symbol) continue;
+        hits.set(row.symbol, statQuote(Number(row.markPrice), Number(row.prevDayMarkPrice), Number(row.annualizedFundingRate)));
+      }
+      finish(undefined, hits);
+    });
+  });
+}
+
+async function assetClasses(): Promise<Map<string, string>> {
+  const res = await fetch(`${API}/v1/view/exchange/markets`, { signal: AbortSignal.timeout(12_000) });
+  if (!res.ok) return new Map();
+  const body = (await res.json()) as { symbol?: string; metadata?: { assetClass?: string } }[];
+  const out = new Map<string, string>();
+  if (!Array.isArray(body)) return out;
+  for (const row of body) {
+    if (row.symbol && row.metadata?.assetClass) out.set(row.symbol, row.metadata.assetClass);
+  }
+  return out;
+}
+
+/** Funding APR and 24h change for every listed market. Cached for a minute. */
+export async function withBoard(rows: MarketRow[]): Promise<MarketRow[]> {
+  const now = Date.now();
+  if (boardCache && now - boardCache.at < BOARD_TTL && boardCache.rows.length === rows.length) {
+    return boardCache.rows;
+  }
+  try {
+    const [hits, classes] = await Promise.all([marketStats(), assetClasses()]);
+    const next = rows.map((row) => {
+      const hit = hits.get(row.symbol);
+      return {
+        ...row,
+        assetClass: classes.get(row.symbol) ?? null,
+        change24h: hit?.change24h ?? null,
+        fundingApr: hit?.fundingApr ?? null,
+      };
+    });
+    const filled = next.filter((row) => row.change24h != null && row.fundingApr != null).length;
+    if (filled > 0 && filled >= rows.length - 2) boardCache = { at: now, rows: next };
+    return next;
+  } catch {
+    if (boardCache) return boardCache.rows;
+    return rows;
+  }
 }
 
 async function pageCandles(symbol: string, days: number): Promise<Candle[]> {

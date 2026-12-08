@@ -53,6 +53,8 @@ export interface InitializeArgs {
   maxPositionNotional: bigint;
   stalenessSecs: number;
   crankBounty: bigint;
+  maxSlippageBps: number;
+  maxBuilderFeeBps: number;
 }
 
 export function encodeInitialize(args: InitializeArgs): Buffer {
@@ -71,6 +73,8 @@ export function encodeInitialize(args: InitializeArgs): Buffer {
     .u64(args.maxPositionNotional)
     .u32(args.stalenessSecs)
     .u64(args.crankBounty)
+    .u16(args.maxSlippageBps)
+    .u16(args.maxBuilderFeeBps)
     .finish();
 }
 
@@ -82,6 +86,10 @@ export function initializeIx(a: {
   lpMint: PublicKey;
   usdc: PublicKey;
   trader: PublicKey;
+  programAccount: PublicKey;
+  programData: PublicKey;
+  map: PublicKey;
+  builder: PublicKey;
   args: InitializeArgs;
 }): TransactionInstruction {
   return new TransactionInstruction({
@@ -96,6 +104,10 @@ export function initializeIx(a: {
       r(SYSTEM_PROGRAM_ID),
       r(TOKEN_PROGRAM_ID),
       w(a.trader),
+      r(a.programAccount),
+      r(a.programData),
+      r(a.map),
+      r(a.builder),
     ],
     data: encodeInitialize(a.args),
   });
@@ -180,18 +192,18 @@ export function vaultWithdrawIx(a: Parameters<typeof amountIx>[1]): TransactionI
   return amountIx(TAG_VAULT_WITHDRAW, a);
 }
 
-export function recordHourlyIx(a: { payer: PublicKey; market: PublicKey; vol: PublicKey; map: PublicKey }): TransactionInstruction {
+export function recordHourlyIx(a: { payer: PublicKey; config: PublicKey; market: PublicKey; vol: PublicKey; map: PublicKey }): TransactionInstruction {
   return new TransactionInstruction({
     programId: program,
-    keys: [w(a.payer, true), r(a.market), w(a.vol), r(a.map)],
+    keys: [w(a.payer, true), r(a.config), r(a.market), w(a.vol), r(a.map)],
     data: Buffer.from([TAG_RECORD_HOURLY]),
   });
 }
 
-export function recordGapIx(a: { payer: PublicKey; market: PublicKey; gap: PublicKey; map: PublicKey }): TransactionInstruction {
+export function recordGapIx(a: { payer: PublicKey; config: PublicKey; market: PublicKey; gap: PublicKey; map: PublicKey }): TransactionInstruction {
   return new TransactionInstruction({
     programId: program,
-    keys: [w(a.payer, true), r(a.market), w(a.gap), r(a.map)],
+    keys: [w(a.payer, true), r(a.config), r(a.market), w(a.gap), r(a.map)],
     data: Buffer.from([TAG_RECORD_GAP]),
   });
 }
@@ -428,6 +440,7 @@ export function executeFillIx(a: {
   vaultToken: PublicKey;
   pending: PublicKey;
   position: PublicKey;
+  userUsdc: PublicKey;
   usdc: PublicKey;
   nonce: bigint;
   gtiCount: number;
@@ -439,15 +452,19 @@ export function executeFillIx(a: {
     keys: [
       w(a.payer, true),
       r(a.config),
-      r(a.market),
+      w(a.market),
       w(a.vault),
       w(a.vaultToken),
       w(a.pending),
       w(a.position),
-      r(SYSTEM_PROGRAM_ID),
+      w(a.userUsdc),
       r(TOKEN_PROGRAM_ID),
       r(a.usdc),
-      ...tailKeys(a),
+      ...(() => {
+        const tail = tailKeys(a);
+        const flight = 15;
+        return [...tail.slice(0, flight), r(SYSTEM_PROGRAM_ID), ...tail.slice(flight)];
+      })(),
     ],
     data,
   });

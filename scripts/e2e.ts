@@ -37,7 +37,9 @@ import {
   instructionFromFixture,
   keypairByPubkey,
   loadManifest,
+  nextOracleTimestamp,
   lpMintPda,
+  programDataPda,
   marketPda,
   openIx,
   oracleUpdateData,
@@ -139,8 +141,18 @@ function signersFor(ix: TransactionInstruction): Keypair[] {
   return out;
 }
 
-/** Fixture oracle timestamps start at 1_900_000_000 and must increase. The clock is 2024; Phoenix still accepts these. */
-let oracleTs = 1_900_010_000n;
+interface PublishedMark { usd: number; ticks: string }
+
+function publishedMark(symbol: string): PublishedMark | undefined {
+  try {
+    const raw = JSON.parse(readFileSync(join(forkDir, "oracle-usd.json"), "utf8")) as Record<string, PublishedMark>;
+    const row = raw[symbol];
+    if (!row || !(row.usd > 0) || !row.ticks) return undefined;
+    return row;
+  } catch {
+    return undefined;
+  }
+}
 
 async function markRefresh(items: { symbol: string; usd?: number }[], moveSpline: boolean): Promise<TransactionInstruction[]> {
   const updates: { symbol: string; usd: number }[] = [];
@@ -148,16 +160,29 @@ async function markRefresh(items: { symbol: string; usd?: number }[], moveSpline
   for (const item of items) {
     const listed = findListed(await accountData(pk(w.map)), item.symbol);
     if (!listed) throw new Error(`${item.symbol} missing from perp asset map`);
-    const usd = item.usd ?? ticksToUsd(listed.markTicks, listed.tickSize, listed.baseLotDecimals);
+    // Resend the USD that produced the current mark. Converting the mark back
+    // to USD and publishing it again walks the price up, and the fill then
+    // sits outside the 1% band.
+    const known = publishedMark(item.symbol);
+    const usd = item.usd ?? known?.usd ?? ticksToUsd(listed.markTicks, listed.tickSize, listed.baseLotDecimals);
     updates.push({ symbol: item.symbol, usd });
     if (!moveSpline) continue;
     const splineMeta = manifest.splines[item.symbol];
     if (!splineMeta) continue;
-    const ticks = item.usd === undefined ? listed.markTicks : usdToTicks(usd, listed.tickSize, listed.baseLotDecimals);
+    let ticks = listed.markTicks;
+    if (item.usd !== undefined) {
+      const prep = instructionFromFixture(
+        manifest.oracle,
+        oracleUpdateData(nextOracleTimestamp(forkDir), [{ symbol: item.symbol, usd }]),
+      );
+      await send(`prep-mark-${item.symbol}`, [prep], signersFor(prep));
+      const after = findListed(await accountData(pk(w.map)), item.symbol);
+      if (!after) throw new Error(`${item.symbol} missing after the mark publish`);
+      ticks = after.markTicks;
+    }
     splines.push(instructionFromFixture(splineMeta, splineUpdateData(ticks)));
   }
-  const timestamp = oracleTs;
-  oracleTs += 1n;
+  const timestamp = nextOracleTimestamp(forkDir);
   json("oracle-refresh", { timestamp: timestamp.toString(), updates, spline: moveSpline });
   return [instructionFromFixture(manifest.oracle, oracleUpdateData(timestamp, updates)), ...splines];
 }
@@ -280,7 +305,7 @@ function openArgs(lots: bigint, n: bigint) {
     floorBps: 1000,
     tenor: 0,
     side: 0,
-    slippageBps: 400,
+    slippageBps: 100,
     nonce: n,
     gtiCount: gti.length,
     atbCount: atb.length,
@@ -300,11 +325,17 @@ async function main(): Promise<void> {
     lpMint,
     usdc: pk(w.usdcMint),
     trader,
+    programAccount: KEVLAR_PROGRAM_ID,
+    programData: programDataPda()[0],
+    map: pk(w.map),
+    builder: pk(w.builderAuthority),
     args: {
       ...SPEC_PRIORS,
       maxPositionNotional: 1_000_000_000_000n,
       stalenessSecs: 3600,
       crankBounty: 1000n,
+      maxSlippageBps: 100,
+      maxBuilderFeeBps: 100,
     },
   })), [payer]);
   await show("after-initialize");
@@ -349,6 +380,7 @@ async function main(): Promise<void> {
   for (const m of [sol, nvda]) {
     await send(`hourly-${m.symbol}`, withBudget(recordHourlyIx({
       payer: payer.publicKey,
+      config,
       market: m.market,
       vol: m.vol,
       map: pk(w.map),
@@ -357,6 +389,7 @@ async function main(): Promise<void> {
   }
   await send("gap-nvda", withBudget(recordGapIx({
     payer: payer.publicKey,
+    config,
     market: nvda.market,
     gap: nvda.gap,
     map: pk(w.map),
@@ -483,6 +516,7 @@ async function main(): Promise<void> {
       vaultToken,
       pending,
       position: positionPda(user.publicKey, sol.market, n2)[0],
+      userUsdc: pk(w.userUsdc),
       usdc: pk(w.usdcMint),
       nonce: n2,
       gtiCount: gti.length,
@@ -508,23 +542,23 @@ async function main(): Promise<void> {
   const warmSplines = Object.values(manifest.splines).map((ix) => instructionFromFixture(ix, Buffer.alloc(1)));
   await cover([
     open(sol, n1),
-    exitIx("close", sol, n1, user.publicKey, 500),
+    exitIx("close", sol, n1, user.publicKey, 100),
     ...fallback.stage,
     ...fallback.execute,
     ...fallback.refund,
     open(sol, nTail),
-    exitIx("tail", sol, nTail, payer.publicKey, 1500),
+    exitIx("tail", sol, nTail, payer.publicKey, 100),
     open(sol, nSettle),
     open(nvda, nKeeper, 20n),
-    exitIx("settle", sol, nSettle, payer.publicKey, 500),
-    exitIx("settle", nvda, nKeeper, payer.publicKey, 500),
+    exitIx("settle", sol, nSettle, payer.publicKey, 100),
+    exitIx("settle", nvda, nKeeper, payer.publicKey, 100),
     warmOracle,
     ...warmSplines,
   ]);
 
   await sendTrade("open-sol", open(sol, n1), [user], [{ symbol: "SOL" }]);
   json("position-open", decodePosition(await accountData(positionPda(user.publicKey, sol.market, n1)[0])));
-  await sendTrade("close-early", exitIx("close", sol, n1, user.publicKey, 500), [user], [{ symbol: "SOL" }]);
+  await sendTrade("close-early", exitIx("close", sol, n1, user.publicKey, 100), [user], [{ symbol: "SOL" }]);
   json("position-closed", decodePosition(await accountData(positionPda(user.publicKey, sol.market, n1)[0])));
 
   const stageExtra = await markRefresh([{ symbol: "SOL" }], false);
@@ -534,21 +568,22 @@ async function main(): Promise<void> {
   await sendVersioned("stage-open", stageIxs, [user, ...refreshSigners(stageExtra)], alt);
   await sendVersioned("execute-fill", execIxs, refreshSigners(execExtra), alt);
   json("position-staged", decodePosition(await accountData(positionPda(user.publicKey, sol.market, n2)[0])));
-  await sendTrade("close-staged", exitIx("close", sol, n2, user.publicKey, 500), [user], [{ symbol: "SOL" }]);
+  await sendTrade("close-staged", exitIx("close", sol, n2, user.publicKey, 100), [user], [{ symbol: "SOL" }]);
 
   await sendTrade("open-tail", open(sol, nTail), [user], [{ symbol: "SOL" }]);
   const tailPos = decodePosition(await accountData(positionPda(user.publicKey, sol.market, nTail)[0]));
   json("position-tail-open", tailPos);
   const listed = findListed(await accountData(pk(w.map)), "SOL");
   if (!listed) throw new Error("SOL missing from fixture map");
-  const usd = ticksToUsd(listed.markTicks, listed.tickSize, listed.baseLotDecimals);
+  const known = publishedMark("SOL");
+  const usd = known?.usd ?? ticksToUsd(listed.markTicks, listed.tickSize, listed.baseLotDecimals);
   const crashed = usd * 0.6;
   json("tail-price-plan", {
     usd,
     crashed,
-    method: "republish the fixture oracle at 60% of mark in the same transaction as trigger_tail_stop, and move the spline with it. Maker bids stay so the close can fill. The stop reads the oracle mark; the fill price is whatever the book matches.",
+    method: "republish the oracle at 60% of the live mark and move the spline by the same factor Phoenix used when the mark was first published. Maker orders were cancelled at fork start so the spline is the book.",
   });
-  const tailBody = exitIx("tail", sol, nTail, payer.publicKey, 1500);
+  const tailBody = exitIx("tail", sol, nTail, payer.publicKey, 100);
   let tailed = false;
   try {
     await sendTrade("tail-stop", tailBody, [payer], [{ symbol: "SOL", usd: crashed }], true);
@@ -599,7 +634,7 @@ async function main(): Promise<void> {
   json("position-keeper-open", decodePosition(await accountData(positionPda(user.publicKey, nvda.market, nKeeper)[0])));
 
   const keeperPreview = await markRefresh([{ symbol: "NVDA" }], false);
-  await cover([...keeperPreview, exitIx("settle", nvda, nKeeper, payer.publicKey, 500)]);
+  await cover([...keeperPreview, exitIx("settle", nvda, nKeeper, payer.publicKey, 100)]);
 
   const beforeWarp = await readClock(connection);
   const restartDir = join(forkDir, "restart-settle");
@@ -609,7 +644,7 @@ async function main(): Promise<void> {
   const afterWarp = await readClock(connection);
   json("clock-after-warp", afterWarp);
 
-  await sendTrade("settle", exitIx("settle", sol, nSettle, payer.publicKey, 500), [payer], [{ symbol: "SOL" }]);
+  await sendTrade("settle", exitIx("settle", sol, nSettle, payer.publicKey, 100), [payer], [{ symbol: "SOL" }]);
   const settledPos = decodePosition(await accountData(positionPda(user.publicKey, sol.market, nSettle)[0]));
   json("position-settled", settledPos);
   if (settledPos.status !== STATUS_SETTLED) throw new Error(`settle left status ${settledPos.status}`);

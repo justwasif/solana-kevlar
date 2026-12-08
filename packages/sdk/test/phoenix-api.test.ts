@@ -4,7 +4,7 @@ import { test } from "node:test";
 import { Connection, PublicKey } from "@solana/web3.js";
 import { PhoenixClient } from "../src/phoenix-api.ts";
 import { PERP_ASSET_MAP_MAINNET } from "../src/ids.ts";
-import { decodePerpAssetMap } from "../src/perp-asset-map.ts";
+import { fetchPerpAssetMap } from "../src/perp-asset-map.ts";
 
 test("phoenix public api serves markets, candles, and funding", { timeout: 60_000 }, async () => {
   const api = new PhoenixClient();
@@ -32,25 +32,21 @@ function mainnetRpc(): string | undefined {
   return undefined;
 }
 
-test("mainnet perp asset map decodes SOL read-only", { timeout: 60_000 }, async () => {
+test("mainnet perp asset map decodes SOL read-only", { timeout: 120_000 }, async () => {
   const rpc = mainnetRpc();
   if (!rpc) {
     console.log(JSON.stringify({ event: "skip-mainnet-map", reason: "RPC_URL_MAINNET unset" }));
     return;
   }
-  const connection = new Connection(rpc, "confirmed");
-  let data: Buffer;
-  try {
-    const account = await connection.getAccountInfo(PERP_ASSET_MAP_MAINNET, "confirmed");
-    if (!account) throw new Error("missing");
-    data = account.data;
-  } catch {
-    throw new Error("mainnet perp asset map read failed");
-  }
-  const markets = decodePerpAssetMap(data);
+  const connection = new Connection(rpc, {
+    commitment: "confirmed",
+    fetch: (input, init) => fetch(input, { ...init, signal: AbortSignal.timeout(25_000) }),
+  });
+  const markets = await fetchPerpAssetMap(connection, PERP_ASSET_MAP_MAINNET);
   const sol = markets.find((m) => m.symbol === "SOL");
   assert.ok(sol, "SOL listed");
   assert.ok(sol.markTicks > 0n);
   assert.ok(sol.tickSize > 0n);
   assert.ok(sol.orderbook instanceof PublicKey);
+  assert.ok(markets.length > 10, "listed markets");
 });

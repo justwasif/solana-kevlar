@@ -203,3 +203,25 @@ These were checked against the code and are not currently exploitable.
 | L-1 | Low | Default crank bounty | Configured 0 becomes 50_000 atoms, taken from the user’s reserve on every tail |
 | L-2 | Low | Flight builder | Permissionless cranks pick the builder; Kevlar does not cap the builder fee |
 | L-3 | Low | Payout cast | `(F + PnL − funding) as u64` truncates above `u64::MAX` and strands the rest |
+
+## Fix status
+
+Each row is fixed. The LiteSVM test is in `programs/kevlar/tests/suite.rs` unless the note says otherwise. The program change is `3c1a654` except where another commit is named.
+
+| ID | Test | Commit | Status |
+|---|---|---|---|
+| C-1 | `wide_open_slippage_is_rejected`, `fill_stays_inside_the_mark_band` | `3c1a654`, band math `c7924a2` | Fixed |
+| H-1 | `fill_stays_inside_the_mark_band` | `3c1a654` | Fixed |
+| H-2 | `fake_perp_asset_map_is_rejected` | `3c1a654`, map stored in `3ebbb1e` | Fixed |
+| H-3 | `hawkeye_program_must_be_the_real_one` | `e379262` | Fixed |
+| H-4 | `initialize_requires_the_upgrade_authority` | `3c1a654` | Fixed |
+| M-1 | `funding_reduces_the_payout` | `c7924a2`, `3c1a654` | Fixed |
+| M-2 | `settled_profit_keeps_the_nav_identity` | `3c1a654` | Fixed |
+| M-3 | `tiny_floor_locks_the_wider_tail` | `c7924a2`, `3c1a654` | Fixed |
+| M-4 | `margin_uses_the_tier_for_the_size` | `dcd5c39`, `3c1a654` | Fixed |
+| M-5 | `decode_fill` requires the return program to be Phoenix or Flight. Covered by every fill in the suite, and by `hawkeye_program_must_be_the_real_one` for the view-margin return. | `e379262` | Fixed |
+| L-1 | `zero_crank_bounty_pays_nothing` | `3c1a654` | Fixed |
+| L-2 | `foreign_builder_is_rejected`, `builder_fee_above_the_cap_is_rejected` | `e379262`, `3c1a654` | Fixed |
+| L-3 | `settle_payout_rejects_u64_overflow` in `crates/kevlar-math`. A LiteSVM position cannot reach a `u64` overflow on this fixture, so the regression is the math test. | `c7924a2` | Fixed |
+
+Suite result after the fixes: 25 passed, 1 ignored (`export_fork_fixture`). Math: 11 passed, including the L-3 test.

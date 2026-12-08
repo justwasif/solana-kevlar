@@ -1,6 +1,7 @@
 packages:
   - "packages/*"
   - "keeper"
+  - "app"
 
 allowBuilds:
   bufferutil: true
